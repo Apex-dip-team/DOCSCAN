@@ -33,6 +33,8 @@ FEATURE_NAMES: List[str] = [
     "sat_mean", "val_std", "white_frac", "hue_entropy", "dominant_color_count",
     # border contrast
     "ring_contrast",
+    # A6.2 broadened set (appended: aimed at ruled paper, book covers, photo prints)
+    "line_ink_frac", "char_fill_ratio", "row_start_std", "sat_high_frac", "sat_center_border_diff",
 ]
 
 
@@ -92,6 +94,31 @@ def _row_features(ink: np.ndarray) -> tuple:
         if hi > lo:
             best_ac = max(best_ac, float(ac[lo:hi].max()))
     return best_var, best_ac
+
+
+def _line_ink_frac(ink: np.ndarray, frac: float) -> float:
+    """Share of ink lying on long straight horizontal / vertical strokes (ruled lines, borders,
+    frames): high for ruled paper and framed covers, low for text."""
+    tot = int(ink.sum())
+    if tot == 0:
+        return 0.0
+    h, w = ink.shape
+    hor = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(3, int(frac * w)), 1)))
+    ver = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(3, int(frac * h)))))
+    return float(np.count_nonzero(hor | ver)) / tot
+
+
+def _row_start_std(ink: np.ndarray) -> float:
+    """Spread of the left edge of the ink rows (std / width): text has an aligned margin, texture and
+    pictures do not. The smaller of the two orientations is kept (pages rotated by 90 degrees)."""
+    best = 1.0
+    for m in (ink, ink.T):
+        rows = m[m.sum(axis=1) >= max(2, m.shape[1] // 50)]
+        if len(rows) < 4:
+            continue
+        starts = rows.argmax(axis=1).astype(np.float64)
+        best = min(best, float(starts.std() / m.shape[1]))
+    return best
 
 
 def _ring_contrast(scene: np.ndarray, q: np.ndarray, frac: float) -> float:
@@ -190,6 +217,10 @@ def extract_features(scene: np.ndarray, cand: Candidate, cfg) -> np.ndarray:
         f["comp_size_median"] = float(np.median(hs[ok]) / long_side) if ok.any() else 0.0
         f["stroke_regularity"] = float(hs[ok].std() / max(hs[ok].mean(), 1e-6)) if ok.sum() >= 3 else 0.0
         f["row_profile_var"], f["row_autocorr_peak"] = _row_features(ink.astype(np.float32))
+        f["line_ink_frac"] = _line_ink_frac(ink, float(fc.line_len_frac))
+        char_px = stats[1:, cv2.CC_STAT_AREA][ok].sum() if ok.any() else 0
+        f["char_fill_ratio"] = float(char_px) / max(int(ink.sum()), 1)
+        f["row_start_std"] = _row_start_std(ink)
 
         # ---- colour on the small thumbnail
         hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
@@ -202,6 +233,13 @@ def extract_features(scene: np.ndarray, cand: Candidate, cfg) -> np.ndarray:
         qz = (small // 64).reshape(-1, 3).astype(np.int32)
         counts = np.bincount(qz[:, 0] * 16 + qz[:, 1] * 4 + qz[:, 2], minlength=64)
         f["dominant_color_count"] = float((counts > 0.05 * counts.sum()).sum())
+        f["sat_high_frac"] = float((ss > float(fc.sat_high)).mean())
+        # photo prints: saturated picture inside a white border -> centre much more colourful than edge
+        hh_, ww_ = ss.shape
+        cy, cx = slice(hh_ // 4, hh_ - hh_ // 4), slice(ww_ // 4, ww_ - ww_ // 4)
+        border = np.ones_like(ss, bool)
+        border[cy, cx] = False
+        f["sat_center_border_diff"] = float((ss[cy, cx].mean() - ss[border].mean()) / 255.0) if border.any() else 0.0
 
         # ---- border contrast in the scene
         f["ring_contrast"] = _ring_contrast(scene, q, float(fc.ring_frac))

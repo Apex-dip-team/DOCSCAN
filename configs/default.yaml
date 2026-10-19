@@ -63,6 +63,8 @@ cascade:
                               # there when the quad is a few px off; measured: all blank-paper "ink")
     char_h_frac: [0.008, 0.08]   # plausible character height / thumbnail long side
     ring_frac: 0.06           # border contrast: ring width as a fraction of the quad size
+    line_len_frac: 0.25       # A6.2: a "long line" spans at least this fraction of the thumbnail side
+    sat_high: 90              # A6.2: strongly coloured pixel (HSV saturation, 0..255)
   heuristic:                  # stage 1: fast coarse filter (reject-only)
     min_area_frac: 0.005
     max_area_frac: 0.90
