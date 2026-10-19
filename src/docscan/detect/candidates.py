@@ -354,8 +354,13 @@ def find_candidates(scene: np.ndarray, cfg) -> List[Candidate]:
                                              -c.area))[: int(d.max_candidates)]
         cands = sorted(cands, key=lambda c: -c.area)
         out: List[Candidate] = []
+        H, W = scene.shape[:2]
+        m = float(d.max_outside_frac)
         for c in cands:
             q = order_quad(c.quad / np.float32(scale))
+            if not (np.all(q[:, 0] >= -m * W) and np.all(q[:, 0] <= (1 + m) * W)
+                    and np.all(q[:, 1] >= -m * H) and np.all(q[:, 1] <= (1 + m) * H)):
+                continue  # a rebuilt / extrapolated corner far outside the frame: not trustworthy
             contour = None
             if c.contour is not None:
                 contour = np.round(c.contour.astype(np.float64) / scale).astype(np.int32).reshape(-1, 1, 2)

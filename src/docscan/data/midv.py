@@ -14,8 +14,9 @@ Expected layout (one folder per document type, e.g. after unzipping `01_alb_id.z
         ground_truth/01_alb_id.json     {"quad": [[x,y] x4]} of the document in the template
         ground_truth/<CLIP>/<CLIP>01_01.json
 
-VERIFIED on the real download (2026-10-14, 4 doc types; `pip install --no-deps midv500` fetches the
-zips into <raw_root>/midv500/): templates ship as `images/<doc_id>.tif` and ARE the clean document
+Download: `python -m docscan.data.midv --download data/raw/midv500` (resumable, plain ftplib).
+VERIFIED on the real download (2026-10-14; 36 doc types by 2026-10-19): templates ship as
+`images/<doc_id>.tif` and ARE the clean document
 (no border), and the template json holds per-field boxes ("field01", "photo", ...), not a document
 quad, so the whole template image is used. Clips TS TA KS KA HS HA PS PA CS CA (T=table,
 K=keyboard, H=hand, P=partial, C=clutter; S/A = Samsung / Apple), 30 `.tif` frames each, 1080x1920.
@@ -40,6 +41,22 @@ from ..io_utils import read_json
 log = logging.getLogger("docscan.data.midv")
 
 _DOC_DIR = re.compile(r"^(\d{2})_([a-z]{3})_(\w+)$")
+
+# All 50 MIDV-500 document types. The train/val/test split is computed over THIS list, so it
+# does not change when only part of the dataset is on disk (a partial download must never move
+# a document type into another split).
+MIDV500_DOC_IDS = (
+    "01_alb_id", "02_aut_drvlic_new", "03_aut_id_old", "04_aut_id", "05_aze_passport",
+    "06_bra_passport", "07_chl_id", "08_chn_homereturn", "09_chn_id", "10_cze_id",
+    "11_cze_passport", "12_deu_drvlic_new", "13_deu_drvlic_old", "14_deu_id_new", "15_deu_id_old",
+    "16_deu_passport_new", "17_deu_passport_old", "18_dza_passport", "19_esp_drvlic", "20_esp_id_new",
+    "21_esp_id_old", "22_est_id", "23_fin_drvlic", "24_fin_id", "25_grc_passport",
+    "26_hrv_drvlic", "27_hrv_passport", "28_hun_passport", "29_irn_drvlic", "30_ita_drvlic",
+    "31_jpn_drvlic", "32_lva_passport", "33_mac_id", "34_mda_passport", "35_nor_drvlic",
+    "36_pol_drvlic", "37_prt_id", "38_rou_drvlic", "39_rus_internalpassport", "40_srb_id",
+    "41_srb_passport", "42_svk_id", "43_tur_id", "44_ukr_id", "45_ukr_passport",
+    "46_ury_passport", "47_usa_bordercrossing", "48_usa_passportcard", "49_usa_ssn82", "50_xpo_id",
+)
 _FRAME_EXTS = (".tif", ".tiff", ".png", ".jpg", ".jpeg")
 _TEMPLATE_LONG_SIDE = (800, 1000)  # PLAN A1.1
 
@@ -96,16 +113,19 @@ def index_midv(raw_root) -> List[MidvDoc]:
 
 def split_midv(docs: Sequence[MidvDoc], fracs: Sequence[float] = (0.70, 0.15, 0.15),
                seed: int = 42) -> Dict[str, List[MidvDoc]]:
-    """Fixed split by document TYPE (no leakage of a document across splits): shuffle the
-    sorted doc ids with `seed`, then cut 70/15/15."""
-    ids = sorted(d.doc_id for d in docs)
+    """Fixed split by document TYPE (no leakage of a document across splits).
+
+    The canonical MIDV-500 ids (plus any extra ids found, e.g. MIDV-2019) are shuffled with
+    `seed` and cut 70/15/15, THEN filtered to the documents present: the assignment of a
+    document type never depends on how much of the dataset has been downloaded."""
+    by_id = {d.doc_id: d for d in docs}
+    ids = sorted(set(MIDV500_DOC_IDS) | set(by_id))
     perm = np.random.default_rng(seed).permutation(len(ids))
     n_tr = int(round(fracs[0] * len(ids)))
     n_va = int(round(fracs[1] * len(ids)))
-    by_id = {d.doc_id: d for d in docs}
     order = [ids[int(i)] for i in perm]
     parts = {"train": order[:n_tr], "val": order[n_tr:n_tr + n_va], "test": order[n_tr + n_va:]}
-    return {k: [by_id[i] for i in sorted(v)] for k, v in parts.items()}
+    return {k: [by_id[i] for i in sorted(v) if i in by_id] for k, v in parts.items()}
 
 
 def read_quad(gt_json: Path) -> Optional[np.ndarray]:
@@ -184,38 +204,65 @@ def export_midv_real(raw_root, out_root, every_nth: int = 3) -> None:
     raise NotImplementedError("Member A: A1.7 is scheduled after the MVP (needs the MIDV layout verified)")
 
 
+MIDV_FTP_HOST = "smartengines.com"
+MIDV_FTP_DIR = "midv-500/dataset"
+
+
+def _ftp_fetch(name: str, dst: Path, timeout: float = 60.0) -> Path:
+    """Download <name>.zip into dst/<name>.zip.part, RESUMING a partial file (FTP REST), then
+    rename to .zip once the size matches the server's. Plain ftplib: urllib's FTP handler
+    (used by the midv500 package) fails on this server's "229 Extended Passive Mode" replies."""
+    import ftplib
+    part = dst / f"{name}.zip.part"
+    with ftplib.FTP(MIDV_FTP_HOST, timeout=timeout) as ftp:
+        ftp.login()
+        ftp.cwd(MIDV_FTP_DIR)
+        ftp.voidcmd("TYPE I")  # SIZE needs binary mode on some servers
+        size = ftp.size(f"{name}.zip")
+        have = part.stat().st_size if part.exists() else 0
+        if size is not None and have > size:  # corrupt leftover: start over
+            part.unlink()
+            have = 0
+        if size is None or have < size:
+            with open(part, "ab") as fh:
+                ftp.retrbinary(f"RETR {name}.zip", fh.write, blocksize=1 << 16, rest=have or None)
+    got = part.stat().st_size
+    if size is not None and got != size:
+        raise IOError(f"{name}: {got} of {size} bytes")
+    final = dst / f"{name}.zip"
+    part.replace(final)
+    return final
+
+
 def download_midv500(dst, attempts: int = 3) -> List[str]:
-    """Resumable MIDV-500 download (needs `pip install --no-deps midv500`: its opencv-python
-    dependency would clash with opencv-python-headless). Uses the package's link list and
-    download/unzip helpers; skips document folders that are already extracted, retries each
-    file `attempts` times, and returns the doc ids still missing (stops at the first file
-    the server keeps refusing: Smart Engines' FTP blocked us for days after ~3 GB)."""
+    """Resumable MIDV-500 download into `dst` (50 zips of ~650 MB from Smart Engines' FTP).
+
+    Skips document folders that are already extracted; an interrupted zip continues where it
+    stopped. Each file is tried `attempts` times; on the first file the server keeps refusing
+    the function stops (the server has blocked us for days after a few GB) and returns the doc
+    ids still missing, so a caller can wait and retry later."""
     import time
-    from midv500.download_dataset import midv500_links
-    from midv500.utils import download, unzip
+    import zipfile
 
     dst = Path(dst)
     dst.mkdir(parents=True, exist_ok=True)
-    names = [link.split("/")[-1][:-4] for link in midv500_links]
-    for link, name in zip(midv500_links, names):
+    for name in MIDV500_DOC_IDS:
         if (dst / name / "ground_truth").is_dir():
             continue
         for attempt in range(1, attempts + 1):
-            zp = dst / f"{name}.zip"
             try:
-                if zp.exists():
-                    zp.unlink()  # a partial zip from an interrupted run
-                download(link, str(dst))
-                unzip(str(zp), str(dst))
+                zp = _ftp_fetch(name, dst)
+                with zipfile.ZipFile(zp) as zf:
+                    zf.extractall(dst)
                 zp.unlink()
                 log.info("MIDV %s ok", name)
                 break
-            except Exception as e:  # network errors come in many types (URLError, socket, ftplib)
+            except Exception as e:  # network errors come in many types (socket, ftplib, IOError)
                 log.warning("MIDV %s attempt %d failed: %r", name, attempt, e)
-                time.sleep(60 * attempt)
+                time.sleep(30 * attempt)
         else:
             break
-    return [n for n in names if not (dst / n / "ground_truth").is_dir()]
+    return [n for n in MIDV500_DOC_IDS if not (dst / n / "ground_truth").is_dir()]
 
 
 if __name__ == "__main__":

@@ -30,6 +30,8 @@ detect:
   min_side_px: 24             # in downscaled coordinates
   nms_iou: 0.7                # merge duplicate candidates above this quad IoU
   max_candidates: 60          # hard cap (best outlines first), keeps runtime and memory bounded
+  max_outside_frac: 0.08      # drop quads with a corner further outside the scene than this x side
+                              # (validate_detections allows 0.10; rebuilt clipped corners can overshoot)
   min_fallback_solidity: 0.85 # minAreaRect fallback only if hull area / rect area >= this
   grad_block: 15              # edge map (b): adaptive-threshold block size on the morph gradient
   grad_c: -4                  # pixel must exceed the local mean by 4 grey levels
@@ -52,6 +54,15 @@ detect:
 
 cascade:
   mode: full                  # full | heuristic_only | heuristic_ml   (ablation switch)
+  features:
+    thumb_side: 128           # edge / texture / colour features (and the DL head input)
+    text_thumb_side: 256      # O2: text-likeness features (text lines on small notes are ~5 px at 128)
+    ink_block_frac: 0.08      # adaptive-threshold block = this x thumbnail long side (forced odd)
+    ink_c: 10                 # ink = darker than the local mean by more than this
+    text_margin_frac: 0.03    # text features ignore this border of the thumbnail (desk bleeds in
+                              # there when the quad is a few px off; measured: all blank-paper "ink")
+    char_h_frac: [0.008, 0.08]   # plausible character height / thumbnail long side
+    ring_frac: 0.06           # border contrast: ring width as a fraction of the quad size
   heuristic:                  # stage 1: fast coarse filter (reject-only)
     min_area_frac: 0.005
     max_area_frac: 0.90
@@ -61,15 +72,24 @@ cascade:
     min_text_components: 8
   ml:                         # stage 2: classical ML decides most candidates
     model_path: models/cascade_ml.joblib
-    accept_hi: 0.65           # p >= hi  -> accept
-    reject_lo: 0.35           # p <= lo  -> reject ; in between -> ambiguous (stage 3)
+    accept_hi: 0.90           # p >= hi  -> accept
+    reject_lo: 0.60           # p <= lo  -> reject ; in between -> ambiguous (stage 3)
+    train:
+      models: [rf, svm, hgb]  # all are trained; the best validation F1 is saved
+      rf: {n_estimators: 300, max_depth: 18, min_samples_leaf: 3}   # capped depth: file stays < 20 MB
+      svm: {C: 10.0, gamma: scale, max_samples: 15000}   # RBF SVC is O(n^2): train on a stratified subsample
+      hgb: {learning_rate: 0.05, max_iter: 600, max_leaf_nodes: 31}   # gradient boosting: best val recall
+      max_model_mb: 20
+  dedup_iou: 0.5              # (v1.1) accepted duplicates: IoU above this ...
+  dedup_containment: 0.8      # ... or intersection / smaller area above this -> keep the higher score
   dl:                         # stage 3: tie-breaker, ambiguous candidates only (STRETCH)
     enabled: false
     backbone: mobilenet_v3_small
     head_path: models/cascade_dl_head.joblib
     input_size: 128
     accept_thresh: 0.5
-  final_accept_thresh: 0.5    # used when dl is disabled: ambiguous -> p_ml >= this
+  final_accept_thresh: 0.75   # used when dl is disabled: ambiguous -> p_ml >= this. Chosen on val
+                              # (hgb, T0: P 0.929 R 0.915 at 0.75; 0.5 gives P 0.878 R 0.930)
 
 synth:
   canvas_wh: [1600, 1200]

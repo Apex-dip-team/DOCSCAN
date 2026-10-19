@@ -1,0 +1,312 @@
+"""
+docscan.detect.train_cascade -- Member A. Train stage 2 of the rejection cascade (PLAN A4).
+
+    python -m docscan.detect.train_cascade --train data/synth/train --val data/synth/val \
+        --out models/cascade_ml.joblib [--workers 4]
+
+Per scene: find_candidates -> extract_features -> labels from candidate_labels (B0; a local
+stand-in that follows the same rule is used until B0 is implemented). Candidate features are
+cached per split (data/cache/), so retraining is fast. RandomForest, RBF-SVM and gradient
+boosting are trained on
+the candidates that pass the heuristic stage; the full cascade (heuristics + ML + dedup) is
+replayed on val and the model with the better rejection F1 is saved.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import logging
+import time
+from pathlib import Path
+from typing import Dict, List, Optional
+
+import numpy as np
+
+from ..config import load_config, resolve_path
+from ..geometry import quad_area, quad_iou
+from ..io_utils import read_image, read_json, write_json
+from ..types import Candidate, SceneAnnotation
+from . import classifier
+from .candidates import find_candidates
+from .cascade import decide
+from .features import FEATURE_NAMES, extract_features
+from .heuristics import heuristic_stage
+
+log = logging.getLogger("docscan.detect.train_cascade")
+
+_SOURCES = ("contour", "hough", "overlap_resolved")
+
+
+# ----------------------------------------------------------------------------
+# labels (B0's rule)
+# ----------------------------------------------------------------------------
+def _labels_standin(quads, ann: SceneAnnotation, cfg, duplicates: str = "ignore") -> List[int]:
+    """Local copy of PLAN B0 `candidate_labels` until Member B implements it.
+    1 = IoU >= thresh with a required GT document and the best candidate for it; -1 (ignored) =
+    matches an optional document, or a non-best duplicate of a required one (1 instead when
+    duplicates="positive"); 0 = everything else."""
+    thr, min_vis = float(cfg.eval.iou_thresh), float(cfg.eval.min_visible_fraction)
+    docs = [o for o in ann.objects if o.kind == "document"]
+    labels = [0] * len(quads)
+    if not docs or not len(quads):
+        return labels
+    iou = np.array([[quad_iou(q, o.quad) for o in docs] for q in quads])
+    best_doc = iou.argmax(axis=1)
+    owner: Dict[int, List[int]] = {}
+    for i in range(len(quads)):
+        j = int(best_doc[i])
+        if iou[i, j] < thr:
+            continue
+        if docs[j].visible_fraction < min_vis:
+            labels[i] = -1  # optional document: neither right nor wrong
+        else:
+            owner.setdefault(j, []).append(i)
+    for j, idx in owner.items():
+        best = max(idx, key=lambda i: iou[i, j])
+        for i in idx:
+            labels[i] = 1 if (i == best or duplicates == "positive") else -1
+    return labels
+
+
+def candidate_labels(quads, ann: SceneAnnotation, cfg, duplicates: str = "ignore") -> List[int]:
+    """B0's `candidate_labels` when available, else the identical local rule."""
+    try:
+        from ..eval.detection_metrics import candidate_labels as b0
+        return [int(v) for v in b0(quads, ann, cfg, duplicates=duplicates)]
+    except NotImplementedError:
+        return _labels_standin(quads, ann, cfg, duplicates)
+
+
+# ----------------------------------------------------------------------------
+# per-split candidate dataset (cached)
+# ----------------------------------------------------------------------------
+def _scene_rows(json_path: str, cfg) -> dict:
+    from ..data.annotations import load_annotation
+    ann = load_annotation(json_path)
+    img = read_image(ann.image_path)
+    cands = find_candidates(img, cfg)
+    quads = [c.quad for c in cands]
+    feats = np.stack([extract_features(img, c, cfg) for c in cands]) if cands else np.zeros((0, len(FEATURE_NAMES)), np.float32)
+    return {
+        "scene_id": ann.scene_id, "tier": ann.tier,
+        "feats": feats.astype(np.float32),
+        "quads": np.asarray(quads, np.float32).reshape(-1, 4, 2),
+        "quad_fit": np.asarray([c.quad_fit for c in cands], np.float32),
+        "source": np.asarray([_SOURCES.index(c.source) for c in cands], np.int8),
+        "y_pos": np.asarray(candidate_labels(quads, ann, cfg, "positive"), np.int8),
+        "y_ign": np.asarray(candidate_labels(quads, ann, cfg, "ignore"), np.int8),
+    }
+
+
+_WCFG = {}
+
+
+def _init(cfg) -> None:
+    logging.basicConfig(level=logging.WARNING)
+    _WCFG["cfg"] = cfg
+
+
+def _work(json_path: str) -> dict:
+    return _scene_rows(json_path, _WCFG["cfg"])
+
+
+def _cache_key(split_root: Path, cfg, n: int) -> str:
+    man = split_root / "manifest.json"
+    parts = {"detect": cfg.detect.to_dict(), "features": cfg.cascade.features.to_dict(),
+             "names": FEATURE_NAMES, "eval": cfg.eval.to_dict(), "n": n,
+             "manifest": read_json(man) if man.exists() else None}
+    return hashlib.sha1(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()[:12]
+
+
+def build_dataset(split_root, cfg, workers: int = 1, cache_dir=None, n: Optional[int] = None) -> List[dict]:
+    """Candidate rows for every scene of a split (list of per-scene dicts), cached on disk."""
+    from ..data.annotations import list_annotations
+    split_root = Path(split_root)
+    paths = [str(p) for p in list_annotations(split_root)][: n or None]
+    if not paths:
+        raise FileNotFoundError(f"no annotations under {split_root}")
+    cache = None
+    if cache_dir is not None:
+        cache = Path(cache_dir) / f"cands_{split_root.name}_{_cache_key(split_root, cfg, len(paths))}.npz"
+        if cache.exists():
+            with np.load(cache, allow_pickle=True) as z:
+                return list(z["rows"])
+    from tqdm import tqdm
+    t0 = time.perf_counter()
+    if workers > 1:
+        from concurrent.futures import ProcessPoolExecutor
+        with ProcessPoolExecutor(workers, initializer=_init, initargs=(cfg,)) as ex:
+            rows = list(tqdm(ex.map(_work, paths, chunksize=4), total=len(paths), desc=f"cands {split_root.name}"))
+    else:
+        rows = [_scene_rows(p, cfg) for p in tqdm(paths, desc=f"cands {split_root.name}")]
+    log.info("%s: %d scenes in %.0f s", split_root.name, len(rows), time.perf_counter() - t0)
+    if cache is not None:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(cache, rows=np.array(rows, dtype=object))
+    return rows
+
+
+# ----------------------------------------------------------------------------
+# evaluation: replay the whole cascade on cached rows
+# ----------------------------------------------------------------------------
+def _cands(row: dict) -> List[Candidate]:
+    return [Candidate(cand_id=i, quad=q, contour=None, source=_SOURCES[int(s)], area=quad_area(q), quad_fit=float(f))
+            for i, (q, s, f) in enumerate(zip(row["quads"], row["source"], row["quad_fit"]))]
+
+
+def evaluate_rows(rows: List[dict], cfg, model: Optional[dict], mode: str) -> dict:
+    """Rejection P/R over all candidates (labels duplicates="ignore", -1 skipped; positive
+    prediction = accepted), per stage and per tier. Mirrors PLAN B0's rejection metric."""
+    old = cfg.cascade.mode
+    cfg.cascade.mode = mode
+    try:
+        tot = {"tp": 0, "fp": 0, "fn": 0, "tn": 0}
+        tiers: Dict[str, Dict[str, int]] = {}
+        stage = {"heuristic": [0, 0], "ml": [0, 0]}
+        for row in rows:
+            if len(row["quads"]) == 0:
+                continue
+            cands = _cands(row)
+            dets = decide(cands, row["feats"], cfg, model)
+            # decide() reorders: map back through the quad (exact copies)
+            order = {tuple(np.round(c.quad.ravel(), 3)): i for i, c in enumerate(cands)}
+            t = tiers.setdefault(row["tier"], {"tp": 0, "fp": 0, "fn": 0, "tn": 0})
+            for d in dets:
+                y = int(row["y_ign"][order[tuple(np.round(d.quad.ravel(), 3))]])
+                if y < 0:
+                    continue
+                key = ("tp" if y else "fp") if d.accepted else ("fn" if y else "tn")
+                tot[key] += 1
+                t[key] += 1
+                stage[d.decided_by][0] += 1
+                stage[d.decided_by][1] += int(d.accepted == bool(y))
+    finally:
+        cfg.cascade.mode = old
+
+    def prf(c):
+        p = c["tp"] / max(c["tp"] + c["fp"], 1)
+        r = c["tp"] / max(c["tp"] + c["fn"], 1)
+        return {"precision": p, "recall": r, "f1": 2 * p * r / max(p + r, 1e-9), **c}
+
+    return {"rejection": prf(tot), "by_tier": {k: prf(v) for k, v in sorted(tiers.items())},
+            "by_stage": {k: {"n": n, "acc": a / max(n, 1)} for k, (n, a) in stage.items()}}
+
+
+# ----------------------------------------------------------------------------
+# training
+# ----------------------------------------------------------------------------
+def _train_xy(rows: List[dict], cfg):
+    """Stage-2 training set: candidates that survive the heuristics, labels != -1."""
+    X, y = [], []
+    for row in rows:
+        for f, c, lab in zip(row["feats"], _cands(row), row["y_pos"]):
+            if lab >= 0 and heuristic_stage(f, c, cfg) is None:
+                X.append(f)
+                y.append(int(lab))
+    return np.asarray(X, np.float32), np.asarray(y, np.int64)
+
+
+def _fit(kind: str, X: np.ndarray, y: np.ndarray, cfg):
+    tr = cfg.cascade.ml.train
+    seed = int(cfg.seed)
+    if kind == "rf":
+        from sklearn.ensemble import RandomForestClassifier
+        p = tr.rf
+        est = RandomForestClassifier(n_estimators=int(p.n_estimators), max_depth=int(p.max_depth),
+                                     min_samples_leaf=int(p.min_samples_leaf), class_weight="balanced_subsample",
+                                     n_jobs=-1, random_state=seed)
+        return est.fit(X, y)
+    if kind == "svm":
+        from sklearn.calibration import CalibratedClassifierCV
+        from sklearn.pipeline import make_pipeline
+        from sklearn.preprocessing import StandardScaler
+        from sklearn.svm import SVC
+        p = tr.svm
+        if len(y) > int(p.max_samples):  # stratified subsample: RBF SVC training is O(n^2)
+            rng = np.random.default_rng(seed)
+            keep = []
+            for cls in (0, 1):
+                idx = np.where(y == cls)[0]
+                k = int(round(int(p.max_samples) * len(idx) / len(y)))
+                keep.append(rng.choice(idx, size=max(1, min(k, len(idx))), replace=False))
+            keep = np.sort(np.concatenate(keep))
+            X, y = X[keep], y[keep]
+        # sigmoid (Platt) calibration gives P(document); SVC(probability=True) is deprecated in sklearn 1.9
+        svc = SVC(C=float(p.C), gamma=p.gamma, class_weight="balanced", random_state=seed)
+        est = make_pipeline(StandardScaler(), CalibratedClassifierCV(svc, method="sigmoid", cv=3, ensemble=False))
+        return est.fit(X, y)
+    if kind == "hgb":
+        from sklearn.ensemble import HistGradientBoostingClassifier
+        p = tr.hgb
+        est = HistGradientBoostingClassifier(learning_rate=float(p.learning_rate), max_iter=int(p.max_iter),
+                                             max_leaf_nodes=int(p.max_leaf_nodes), class_weight="balanced",
+                                             random_state=seed)
+        return est.fit(X, y)
+    raise ValueError(f"unknown model kind {kind!r}")
+
+
+def _fmt(name: str, m: dict) -> str:
+    r = m["rejection"]
+    return (f"{name:16s} P {r['precision']:.3f}  R {r['recall']:.3f}  F1 {r['f1']:.3f}   "
+            f"tp {r['tp']} fp {r['fp']} fn {r['fn']} tn {r['tn']}")
+
+
+def train(train_root, val_root, out, cfg, workers: int = 1, cache_dir=None, n_train: Optional[int] = None) -> dict:
+    """Train both model kinds, replay the cascade on val, save the better one. Returns the report."""
+    tr_rows = build_dataset(train_root, cfg, workers, cache_dir, n_train)
+    va_rows = build_dataset(val_root, cfg, workers, cache_dir)
+    X, y = _train_xy(tr_rows, cfg)
+    if len(np.unique(y)) < 2:
+        raise RuntimeError("training set needs both classes")
+    log.info("train: %d stage-2 samples (%d documents) from %d scenes", len(y), int(y.sum()), len(tr_rows))
+
+    report = {"n_train_scenes": len(tr_rows), "n_val_scenes": len(va_rows), "n_train_samples": int(len(y)),
+              "n_train_pos": int(y.sum()), "val": {}}
+    report["val"]["heuristic_only"] = evaluate_rows(va_rows, cfg, None, "heuristic_only")
+    print(_fmt("heuristic_only", report["val"]["heuristic_only"]))
+    best = None
+    for kind in cfg.cascade.ml.train.models:
+        t0 = time.perf_counter()
+        est = _fit(kind, X, y, cfg)
+        model = {"model": est, "feature_names": list(FEATURE_NAMES)}
+        m = evaluate_rows(va_rows, cfg, model, "heuristic_ml")
+        m["fit_s"] = time.perf_counter() - t0
+        report["val"][f"heuristic_ml_{kind}"] = m
+        print(_fmt(f"heuristic_ml/{kind}", m) + f"   ({m['fit_s']:.0f} s)")
+        if best is None or m["rejection"]["f1"] > best[2]["rejection"]["f1"]:
+            best = (kind, est, m)
+
+    kind, est, m = best
+    out = resolve_path(out)
+    classifier.save_model(est, out, {"model_type": kind, "val_rejection": m["rejection"],
+                                     "n_train_scenes": len(tr_rows), "train_root": str(train_root)})
+    size_mb = out.stat().st_size / 1e6
+    report.update(best=kind, model_path=str(out), model_mb=size_mb)
+    print(f"saved {kind} -> {out} ({size_mb:.1f} MB)")
+    if size_mb > float(cfg.cascade.ml.train.max_model_mb):
+        log.warning("model file is %.1f MB (> %s MB): lower rf.max_depth or raise min_samples_leaf",
+                    size_mb, cfg.cascade.ml.train.max_model_mb)
+    for t, v in m["by_tier"].items():
+        print(f"  val {t}: P {v['precision']:.3f} R {v['recall']:.3f} F1 {v['f1']:.3f}")
+    print("  by stage:", {k: f"n={v['n']} acc={v['acc']:.3f}" for k, v in m["by_stage"].items()})
+    return report
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description="Train the cascade's ML stage (PLAN A4)")
+    ap.add_argument("--train", default="data/synth/train")
+    ap.add_argument("--val", default="data/synth/val")
+    ap.add_argument("--out", default=None, help="default: cascade.ml.model_path")
+    ap.add_argument("--workers", type=int, default=1)
+    ap.add_argument("--cache-dir", default="data/cache", help="'' disables the candidate cache")
+    ap.add_argument("--n-train", type=int, default=None, help="use only the first N training scenes")
+    ap.add_argument("--report", default="results/train_cascade_report.json")
+    ap.add_argument("--config", default=None)
+    a = ap.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    c = load_config(a.config)
+    rep = train(resolve_path(a.train), resolve_path(a.val), a.out or c.cascade.ml.model_path, c,
+                a.workers, resolve_path(a.cache_dir) if a.cache_dir else None, a.n_train)
+    write_json(resolve_path(a.report), rep)
+    print("report ->", resolve_path(a.report))

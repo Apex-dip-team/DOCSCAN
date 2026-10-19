@@ -86,3 +86,14 @@ def test_midv_index_template_and_split(tmp_path):
     assert sum(map(len, ids)) == 10 and not (ids[0] & ids[1] or ids[0] & ids[2] or ids[1] & ids[2])
     assert parts == split_midv(docs)
     assert index_midv(tmp_path / "missing") == []
+
+
+def test_midv_split_does_not_depend_on_partial_download():
+    """A document type keeps its split whether 36 or all 50 types are on disk."""
+    from pathlib import Path
+    from docscan.data.midv import MIDV500_DOC_IDS, MidvDoc
+    docs = [MidvDoc(doc_id=i, country=i.split("_")[1], doc_type="x", root=Path(i)) for i in MIDV500_DOC_IDS]
+    full = {s: {d.doc_id for d in v} for s, v in split_midv(docs).items()}
+    assert [len(full[s]) for s in ("train", "val", "test")] == [35, 8, 7]
+    part = {s: {d.doc_id for d in v} for s, v in split_midv(docs[:36]).items()}
+    assert all(part[s] == full[s] & set(MIDV500_DOC_IDS[:36]) for s in full)

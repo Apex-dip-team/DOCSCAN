@@ -108,6 +108,20 @@ def test_page_with_clipped_corner_is_recovered(cfg):
     assert match_quads([c.quad for c in contour_candidates(m, cfg)], [q], 0.9)
 
 
+def test_candidates_stay_inside_validator_margin(cfg):
+    """Pages cut by the image border: rebuilt corners must not leave the allowed margin
+    (validate_detections rejects quads more than 10% outside the scene)."""
+    import cv2
+    scene = np.full((600, 800, 3), 90, np.uint8)
+    for q in ([[-120, 100], [260, 60], [300, 380], [-80, 420]],      # sticks out on the left
+              [[600, -150], [900, -60], [840, 250], [560, 200]]):     # top-right corner region
+        cv2.fillConvexPoly(scene, np.array(q, np.int32), (235, 235, 235))
+    m = float(cfg.detect.max_outside_frac)
+    for c in find_candidates(scene, cfg):
+        assert np.all(c.quad[:, 0] >= -m * 800) and np.all(c.quad[:, 0] <= (1 + m) * 800)
+        assert np.all(c.quad[:, 1] >= -m * 600) and np.all(c.quad[:, 1] <= (1 + m) * 600)
+
+
 def test_cluster_lines_separates_orientations():
     lines = np.array([[0, 0, 100, 0], [0, 50, 100, 52], [0, 0, 0, 100], [50, 0, 52, 100],
                       [0, 0, 70, 70], [10, 0, 80, 70], [0, 70, 70, 0], [0, 80, 70, 10]], np.float64)

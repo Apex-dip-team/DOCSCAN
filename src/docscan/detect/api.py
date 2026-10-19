@@ -26,15 +26,15 @@ from . import candidates as _candidates
 
 
 def find_candidates(scene_bgr: np.ndarray, cfg) -> List[Candidate]:
-    """Candidate document quads (PLAN A2): contours of three edge maps + Hough fallback."""
+    """Candidate document quads (PLAN A2): contours of four edge maps + Hough fallback."""
     return _candidates.find_candidates(scene_bgr, cfg)
 
 
 def classify_candidates(scene_bgr: np.ndarray, cands: List[Candidate], cfg) -> List[Detection]:
-    # STUB until A4 (cascade): accepts everything.
-    return [Detection(det_id=i, quad=c.quad, score=1.0, accepted=True, decided_by="heuristic",
-                      source=c.source, contour=c.contour, quad_fit=c.quad_fit)
-            for i, c in enumerate(cands)]
+    """Rejection cascade (PLAN A4) over ANY candidate list; returns all of them with the
+    accepted flag. Stateless; falls back to the heuristic stage if no model file exists."""
+    from .cascade import run_cascade  # local import keeps `import docscan.detect.api` light
+    return run_cascade(scene_bgr, list(cands), cfg)
 
 
 def detect_all(scene_bgr: np.ndarray, cfg) -> List[Detection]:
