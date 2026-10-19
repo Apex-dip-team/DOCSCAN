@@ -5,6 +5,10 @@ PUBLIC (used only inside A's generator):
     index_midv(raw_root)                -> List[MidvDoc]     # one entry per document type
     rectified_template(midv_doc, rng)   -> np.ndarray (BGR)  # clean upright document image
     split_midv(docs, fracs, seed)       -> Dict[split, List[MidvDoc]]
+    export_midv_real(raw_root, out_root, every_nth=3) -> Path   # A1.7 real-photo test split
+CLI:
+    python -m docscan.data.midv --download data/raw/midv500
+    python -m docscan.data.midv --export-real --out data/midv_real/test
 
 Expected layout (one folder per document type, e.g. after unzipping `01_alb_id.zip`):
 
@@ -199,9 +203,80 @@ def rectified_template(midv_doc: MidvDoc, rng: Optional[np.random.Generator] = N
     return _fit_long_side(img, *_TEMPLATE_LONG_SIDE)
 
 
-def export_midv_real(raw_root, out_root, every_nth: int = 3) -> None:
-    """A1.7 (after the MVP): real clutter frames of the test-split document types."""
-    raise NotImplementedError("Member A: A1.7 is scheduled after the MVP (needs the MIDV layout verified)")
+REAL_CLIPS = ("CS", "CA")  # the two "clutter" clips per document type (Samsung, Apple)
+
+
+def _visible_in_frame(q: np.ndarray, w: int, h: int) -> float:
+    """Fraction of the quad's area inside the frame (cards may be partly out of view)."""
+    area = abs(float(cv2.contourArea(q.astype(np.float32))))
+    if area < 1e-6:
+        return 0.0
+    m = np.zeros((h, w), np.uint8)
+    cv2.fillPoly(m, [np.round(q).astype(np.int32).reshape(-1, 1, 2)], 1)
+    return float(min(1.0, m.sum() / area))
+
+
+def export_midv_real(raw_root, out_root, every_nth: int = 3, *, cfg=None,
+                     clips: Sequence[str] = REAL_CLIPS, max_side: int = 2000,
+                     jpeg_quality: int = 95) -> Path:
+    """A1.7: real cluttered photos of the TEST-split document types (no leakage into training),
+    written in the standard split layout (scenes/, annotations/, templates/, manifest.json), so the
+    benchmark runs on it unchanged. One `document` object per frame: the MIDV GT quad (document's
+    own corner order), tier T0, `visible_fraction` = fraction of the quad inside the frame, the
+    shared MIDV template, `source="midv500/<doc>/<frame>"`. Frames over `max_side` are downscaled
+    (quads too). Other paper visible in a frame is unlabelled, so it counts as a false positive.
+    Resumable: finished frames are skipped."""
+    from ..config import load_config
+    from ..io_utils import ensure_dir, write_json
+    from ..types import CONTRACT_VERSION, SceneAnnotation, SceneObject, annotation_to_dict
+
+    cfg = cfg or load_config()
+    s = cfg.synth
+    docs = split_midv(index_midv(raw_root), tuple(s.split_fracs), int(s.split_seed))["test"]
+    if not docs:
+        raise FileNotFoundError(f"no test-split MIDV document types under {raw_root}")
+    out = ensure_dir(out_root)
+    for sub in ("scenes", "annotations", "templates/midv"):
+        ensure_dir(out / sub)
+    n, skipped = 0, 0
+    for doc in docs:
+        tpl_rel = f"templates/midv/{doc.doc_id}.png"
+        if not (out / tpl_rel).exists():
+            cv2.imwrite(str(out / tpl_rel), rectified_template(doc))
+        for clip in clips:
+            for k, (frame, gt) in enumerate(doc.clips.get(clip, [])):
+                if k % max(1, every_nth):
+                    continue
+                sid = f"{doc.doc_id}_{frame.stem}"
+                if (out / "annotations" / f"{sid}.json").exists():
+                    n += 1
+                    continue
+                q = read_quad(gt)
+                img = cv2.imread(str(frame), cv2.IMREAD_COLOR) if q is not None else None
+                if img is None:
+                    skipped += 1  # malformed GT json or unreadable frame
+                    continue
+                h, w = img.shape[:2]
+                sc = min(1.0, max_side / max(h, w))
+                if sc < 1.0:
+                    img = cv2.resize(img, (int(round(w * sc)), int(round(h * sc))), interpolation=cv2.INTER_AREA)
+                    q = q * np.float32(sc)
+                    h, w = img.shape[:2]
+                cv2.imwrite(str(out / "scenes" / f"{sid}.jpg"), img, [cv2.IMWRITE_JPEG_QUALITY, int(jpeg_quality)])
+                obj = SceneObject(obj_id=0, kind="document", subtype="id", quad=q.astype(np.float32), z_order=0,
+                                  visible_fraction=_visible_in_frame(q, w, h),
+                                  source=f"midv500/{doc.doc_id}/{frame.stem}", template_path=tpl_rel)
+                ann = SceneAnnotation(scene_id=sid, image_path=f"scenes/{sid}.jpg", width=w, height=h,
+                                      tier="T0", seed=0, objects=[obj])
+                write_json(out / "annotations" / f"{sid}.json", annotation_to_dict(ann))  # last: marks done
+                n += 1
+    write_json(out / "manifest.json", {
+        "version": "midv_real_v1", "split": "test", "n_scenes": n, "seed_offset": 0,
+        "config_hash": "", "contract_version": CONTRACT_VERSION, "clips": list(clips), "every_nth": int(every_nth),
+        "midv_doc_ids": [d.doc_id for d in docs], "background_ids": [], "skipped_frames": skipped,
+    })
+    log.info("exported %d real frames of %d test types (%d skipped) to %s", n, len(docs), skipped, out)
+    return out
 
 
 MIDV_FTP_HOST = "smartengines.com"
@@ -269,10 +344,17 @@ if __name__ == "__main__":
     import argparse
     ap = argparse.ArgumentParser(description="MIDV-500 helpers")
     ap.add_argument("--download", metavar="DST", help="resumable download into DST (e.g. data/raw/midv500)")
+    ap.add_argument("--export-real", action="store_true", help="A1.7: real clutter frames of the test types")
+    ap.add_argument("--raw-root", default="data/raw/midv500")
+    ap.add_argument("--out", default="data/midv_real/test")
+    ap.add_argument("--every-nth", type=int, default=3)
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     if a.download:
         missing = download_midv500(a.download)
         print("all 50 documents present" if not missing else f"{len(missing)} still missing, first: {missing[0]}")
+    elif a.export_real:
+        from ..config import resolve_path
+        print("wrote", export_midv_real(resolve_path(a.raw_root), resolve_path(a.out), a.every_nth))
     else:
         ap.print_help()
