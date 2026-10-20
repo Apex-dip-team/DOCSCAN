@@ -188,17 +188,24 @@ illum:
 
 binarize:
   methods: [otsu, sauvola, niblack, tuned]
-  primary: otsu               # switch to "tuned" once implemented; OCR / benchmark use this
-  sauvola: {window: 25, k: 0.2, r: 128}
-  niblack: {window: 25, k: 0.2}     # skimage convention: T = m - k*s
+  primary: tuned              # best mean F on held-out DIBCO 2014-19 (83.2 vs Sauvola 82.9, a tie within
+                              # the 95% CI) and lowest OCR error on our documents; OCR / gallery use this
+  # The parameters below come from a grid search on DIBCO 2009-2013 with bgsub input (the
+  # pipeline's setting): python -m docscan.eval.dibco_experiment tune. Textbook defaults were
+  # sauvola {25, 0.2}, niblack {25, 0.2}; Niblack's best window is ~ the page size (effectively global).
+  sauvola: {window: 35, k: 0.5, r: 128}
+  niblack: {window: 1001, k: 1.5}     # skimage convention: T = m - k*s
   tuned:
-    windows: [15, 31, 61]
-    k: 0.2
+    scale_mode: text          # fixed: windows / min_component_px in pixels | text: relative to the text height
+    windows: [15, 31, 61]     # (fixed) Sauvola windows, px
+    window_mults: [0.35, 0.7, 1.4]   # (text) windows = these x the estimated text height
+    min_component_frac: 0.02  # (text) specks smaller than this x height^2 are removed
+    k: 0.4
     r: 128
-    min_local_std: 0          # > 0: pixels whose local std is below this are forced to paper (to tune on DIBCO)
-    min_component_px: 6       # ink specks smaller than this are removed
-    close_ksize: 0            # closing that repairs broken strokes (< 2 = off). Off: on sharp print it
-                              # merges neighbouring letters (F 90 -> 75 on a test page); DIBCO tuning decides
+    min_local_std: 0          # > 0: pixels whose local std is below this are forced to paper
+    min_component_px: 6       # (fixed) ink specks smaller than this are removed
+    close_ksize: 0            # closing that repairs broken strokes (< 2 = off); off won on DIBCO, and on
+                              # sharp print it merges neighbouring letters
     remove_border_lines: true # drop thin lines along the crop edge (desk / shadow left by rectification)
     border_line_max_thick_frac: 0.01
     border_line_min_len_frac: 0.3

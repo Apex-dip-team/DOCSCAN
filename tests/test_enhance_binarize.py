@@ -159,3 +159,38 @@ def test_real_dibco_loads():
     for it in list_dibco(DIBCO_ROOT)[:5]:
         gray, gt = load_dibco(it)
         assert gray.shape == gt.shape and 0 < (gt == 0).mean() < 0.5
+
+
+# ---------------------------------------------------------------- resolution-adaptive "tuned"
+def scaled_page(scale, seed=0):
+    """The same text page drawn at a given scale (small phone crop vs big scan)."""
+    h, w = int(500 * scale), int(400 * scale)
+    img = np.full((h, w), 230, np.uint8)
+    for y in range(int(36 * scale), h - int(16 * scale), int(32 * scale)):
+        cv2.putText(img, "quick brown fox", (int(20 * scale), y), cv2.FONT_HERSHEY_SIMPLEX, 0.75 * scale, 35,
+                    max(1, int(round(2 * scale))), cv2.LINE_AA)
+    gt = np.where(img < 133, 0, 255).astype(np.uint8)
+    rng = np.random.default_rng(seed)
+    return np.clip(img + rng.normal(0, 4, img.shape), 0, 255).astype(np.uint8), gt
+
+
+def test_text_height_estimate_follows_the_text_size():
+    from docscan.enhance.binarize import estimate_text_height
+    small, big = estimate_text_height(scaled_page(0.6)[0]), estimate_text_height(scaled_page(2.0)[0])
+    assert small is not None and big is not None and big > 2 * small
+    assert estimate_text_height(np.full((100, 100), 220, np.uint8)) is None
+
+
+def test_text_scale_mode_works_at_any_resolution():
+    """One parameter set for small crops and big scans: speck removal in px^2 of text height,
+    so letters in a small crop survive (fixed 60 px would delete them)."""
+    cfg_text = load_config(overrides={"binarize.tuned.scale_mode": "text", "binarize.tuned.min_component_frac": 0.1})
+    cfg_fixed = load_config(overrides={"binarize.tuned.scale_mode": "fixed", "binarize.tuned.min_component_px": 60})
+    small, gt_small = scaled_page(0.6)
+    big, gt_big = scaled_page(2.0)
+    big[100:103, 50:53] = 0                                            # a speck on the big page
+    f_text_small = fmeasure(binarize_gray(small, "tuned", cfg_text), gt_small)
+    f_fixed_small = fmeasure(binarize_gray(small, "tuned", cfg_fixed), gt_small)
+    assert f_text_small > 0.8 and f_text_small > f_fixed_small + 0.1
+    b = binarize_gray(big, "tuned", cfg_text)
+    assert fmeasure(b, gt_big) > 0.8 and b[101, 51] == 255                # speck removed

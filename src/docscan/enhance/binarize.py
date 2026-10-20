@@ -83,6 +83,38 @@ def remove_border_lines(ink: np.ndarray, max_thick_frac: float, min_len_frac: fl
     return ink & ~drop[lab]
 
 
+def estimate_text_height(gray: np.ndarray) -> Optional[float]:
+    """Typical character height in px: area-weighted median height of the ink blobs Otsu finds,
+    ignoring huge blobs. None when there aren't enough letter-like blobs to tell."""
+    ink = otsu_ink(gray)
+    if not ink.any():
+        return None
+    n, _, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
+    h_img, w_img = gray.shape
+    hs = stats[1:, cv2.CC_STAT_HEIGHT]
+    ok = ((stats[1:, cv2.CC_STAT_AREA] >= 4) & (hs >= 3) & (hs <= h_img / 4)
+          & (stats[1:, cv2.CC_STAT_WIDTH] <= w_img / 2))
+    if ok.sum() < 10:
+        return None
+    # area-weighted median: on stained pages the many tiny specks would otherwise outvote the letters
+    h, a = hs[ok].astype(np.float64), stats[1:, cv2.CC_STAT_AREA][ok].astype(np.float64)
+    order = np.argsort(h)
+    cum = np.cumsum(a[order])
+    return float(np.clip(h[order][np.searchsorted(cum, cum[-1] / 2)], 4, 200))
+
+
+def tuned_scales(gray: np.ndarray, t, cache: dict):
+    """(windows, min_component_px) for this image. In scale_mode "text" both follow the text
+    height, so one parameter set works on a 3000 px DIBCO scan and a 400 px phone crop alike."""
+    if str(t.get("scale_mode", "fixed")) == "text":
+        if "text_h" not in cache:
+            cache["text_h"] = estimate_text_height(gray)
+        h = cache["text_h"]
+        if h is not None:
+            return [_odd(round(m * h)) for m in t.window_mults], float(t.min_component_frac) * h * h
+    return [int(w) for w in t.windows], float(t.min_component_px)  # fixed, or text height unknown
+
+
 def tuned_ink(gray: np.ndarray, t, cache: Optional[dict] = None) -> np.ndarray:
     """Multi-scale Sauvola + majority vote + cleanup (parameters in cfg.binarize.tuned).
     `cache` (a dict kept by the caller for ONE image) lets a parameter search reuse the
@@ -95,7 +127,7 @@ def tuned_ink(gray: np.ndarray, t, cache: Optional[dict] = None) -> np.ndarray:
             cache[key] = sauvola_ink(gray, w, t.k, t.get("r", 128))
         return cache[key]
 
-    windows = [int(w) for w in t.windows]
+    windows, min_px = tuned_scales(gray, t, cache)
     votes = sum(sauvola(w).astype(np.uint8) for w in windows)
     ink = votes * 2 > len(windows)  # strict majority
     min_std = float(t.get("min_local_std", 0))
@@ -105,7 +137,7 @@ def tuned_ink(gray: np.ndarray, t, cache: Optional[dict] = None) -> np.ndarray:
         if ("std", w_mid) not in cache:
             cache[("std", w_mid)] = _local_std(gray, w_mid)
         ink &= cache[("std", w_mid)] >= min_std
-    ink = remove_small_components(ink, int(t.min_component_px))
+    ink = remove_small_components(ink, int(round(min_px)))
     c = int(t.close_ksize)
     if c >= 2:
         ink = cv2.morphologyEx(ink.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((c, c), np.uint8)).astype(bool)
