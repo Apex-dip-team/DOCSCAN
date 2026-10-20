@@ -174,11 +174,17 @@ illum:
     dilate_first: true        # grey dilation removes dark text before blurring
     work_side: 512            # estimate the background on a copy downscaled to this long side (speed)
     dilate_ksize: 9           # px at work_side; must exceed the stroke width or text leaks into the background
+    blur: median              # median | gaussian
+    stretch_pct: [1, 99]      # contrast stretch after dividing out the background ...
+    min_stretch_range: 40     # ... skipped if those percentiles are closer than this (blank page)
   homomorphic:
     gamma_l: 0.5
     gamma_h: 1.5
     c: 1.0
     d0_frac: 0.05
+    stretch: false            # percentile stretch after filtering; off: it re-amplifies leftover shading
+    stretch_pct: [1, 99]      # (used only with stretch: true)
+    min_stretch_range: 40
 
 binarize:
   methods: [otsu, sauvola, niblack, tuned]
