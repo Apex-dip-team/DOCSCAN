@@ -37,16 +37,23 @@ from ..io_utils import ensure_dir, get_rng, write_json
 from .enhance_metrics import fmeasure, psnr
 
 ILLUMS = ("none", "bgsub", "homomorphic")
+# the "default params" rows use these published / textbook values, NOT the config, so the table
+# keeps meaning the same thing after tuned values are written into configs/default.yaml
+LITERATURE_DEFAULTS = {"sauvola": {"window": 25, "k": 0.2, "r": 128},     # Sauvola & Pietikainen 2000
+                       "niblack": {"window": 25, "k": 0.2},               # Niblack 1986 (skimage sign)
+                       "tuned": {"scale_mode": "fixed", "windows": [15, 31, 61], "k": 0.2, "r": 128,
+                                 "min_local_std": 0, "min_component_px": 6, "close_ksize": 0}}
 DEGRADE_SEVERITY = 0.7
 
 # parameter grids (all windows odd). Check the tune output: a best value at the edge of its
 # range means the range should grow.
 SAUVOLA_GRID = {"window": [15, 25, 35, 51, 75, 101, 151], "k": [0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.8]}
 NIBLACK_GRID = {"window": [51, 101, 201, 301, 451, 701, 1001], "k": [0.2, 0.4, 0.6, 0.8, 1.0, 1.5, 2.0]}
-TUNED_GRID = {"windows": [[5, 11, 21], [7, 15, 31], [11, 21, 41], [15, 31, 61], [21, 41, 81], [31, 61, 121]],
+TUNED_GRID = {"scale_mode": ["text"],   # resolution-adaptive: DIBCO scans and our small crops differ a lot
+              "window_mults": [[0.15, 0.3, 0.6], [0.2, 0.4, 0.8], [0.25, 0.5, 1], [0.35, 0.7, 1.4], [0.5, 1, 2], [1, 2, 4]],
               "k": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
-              "min_local_std": [0, 2, 4, 8],
-              "min_component_px": [0, 15, 30, 60, 100, 200],
+              "min_local_std": [0, 2, 4],
+              "min_component_frac": [0, 0.02, 0.05, 0.1, 0.2],
               "close_ksize": [0, 2]}
 
 
@@ -82,8 +89,13 @@ def prepare(item: DibcoItem, illum: str, cfg, degrade: bool, seed: int) -> Tuple
 
 
 def _init_worker() -> None:
+    """One job per process: cap OpenCV's and numpy's own threads, or N workers x M threads
+    oversubscribe the CPU. (Setting OMP_NUM_THREADS here would be too late: the BLAS thread
+    pool already exists once numpy is imported; threadpoolctl changes it at runtime.)"""
     import cv2
-    cv2.setNumThreads(1)  # one image per process; library threads would oversubscribe the CPU
+    from threadpoolctl import threadpool_limits
+    cv2.setNumThreads(1)
+    threadpool_limits(1)
 
 
 def _tune_one(args) -> Dict[str, List[float]]:
@@ -149,7 +161,7 @@ def _table_one(args) -> List[dict]:
 
 def table(items: Sequence[DibcoItem], cfg, tuned_best: Optional[Dict[str, dict]], workers: int,
           seed: int = 0, methods: Sequence[str] = ("otsu", "sauvola", "niblack", "tuned")) -> List[dict]:
-    cfg_dicts = {"default": cfg.to_dict()}
+    cfg_dicts = {"default": apply_params(cfg, {m: {"params": p} for m, p in LITERATURE_DEFAULTS.items()}).to_dict()}
     if tuned_best:
         cfg_dicts["tuned"] = apply_params(cfg, tuned_best).to_dict()
     jobs = [(it, cfg_dicts, seed, list(methods)) for it in items]
@@ -169,6 +181,7 @@ def summarize(rows: List[dict]) -> Dict[Tuple, Dict[str, float]]:
 
 
 def to_markdown(summary: Dict[Tuple, Dict[str, float]], years: Sequence[int], tuned_info: Optional[dict]) -> str:
+    """`years` = the years actually evaluated (DIBCO had no 2015 edition, for example)."""
     lines = [f"# DIBCO binarization (held-out years {', '.join(map(str, years))})", "",
              "F-measure in % / PSNR in dB, averaged over images. \"tuned params\" = grid search on the "
              "tuning years only" + (f" ({', '.join(map(str, tuned_info['years']))}, illum={tuned_info['illum']})."
@@ -218,8 +231,8 @@ def main(argv=None) -> None:
         info = json.loads(Path(a.params).read_text()) if a.params else None
         rows = table(items, cfg, info["best"] if info else None, a.workers, int(cfg.seed))
         out = ensure_dir(Path(a.out) if a.out else resolve_path(cfg.paths.results_root) / "dibco" / "table")
-        write_json(out / "metrics.json", {"years": years, "rows": rows, "tuned": info})
-        md = to_markdown(summarize(rows), years, info)
+        write_json(out / "metrics.json", {"years": sorted({it.year for it in items}), "rows": rows, "tuned": info})
+        md = to_markdown(summarize(rows), sorted({it.year for it in items}), info)
         (out / "table.md").write_text(md)
         print(md)
     print(f"{len(items)} images, {time.perf_counter() - t0:.0f} s -> {out}")

@@ -69,4 +69,12 @@ def test_degradation_is_identical_across_runs(fake_dibco):
 def test_apply_params_does_not_touch_the_original():
     best = {"sauvola": {"params": {"window": 51, "k": 0.5}}}
     new = dx.apply_params(CFG, best)
-    assert new.binarize.sauvola.window == 51 and CFG.binarize.sauvola.window == 25
+    assert new.binarize.sauvola.window == 51 and CFG.binarize.sauvola.window != 51
+
+
+def test_default_rows_use_literature_values_not_the_config(fake_dibco):
+    cfg = load_config(overrides={"binarize.sauvola.window": 99, "binarize.sauvola.k": 0.9})
+    items = list_dibco(fake_dibco, [2016])
+    rows = dx.table(items, cfg, None, workers=1, methods=("sauvola",))
+    ref = dx.table(items, load_config(), None, workers=1, methods=("sauvola",))
+    assert [r["fmeasure"] for r in rows] == [r["fmeasure"] for r in ref]
