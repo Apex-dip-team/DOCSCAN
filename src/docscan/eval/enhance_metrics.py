@@ -1,6 +1,6 @@
 """
 Member B owns this file. Quality metrics for rectified / enhanced / binarized documents.
-(fmeasure, psnr and residual_skew_deg are still stubs.)
+(residual_skew_deg is still a stub.)
 
 PUBLIC CONTRACT (B-internal, listed so A knows they exist):
     fmeasure(pred_bin, gt_bin) -> float          # ink (0) is the positive class
@@ -24,12 +24,30 @@ from ..geometry import best_cyclic_alignment
 SSIM_MAX_SIDE = 512  # compare at this template size: we want alignment, not sensor noise
 
 
-def fmeasure(pred_bin, gt_bin):
-    raise NotImplementedError("Member B: implement (PLAN B5)")
+def _check_pair(pred_bin: np.ndarray, gt_bin: np.ndarray) -> None:
+    if pred_bin.shape != gt_bin.shape:
+        raise ValueError(f"shape mismatch: prediction {pred_bin.shape} vs ground truth {gt_bin.shape}")
 
 
-def psnr(pred_bin, gt_bin):
-    raise NotImplementedError("Member B: implement (PLAN B5)")
+def fmeasure(pred_bin: np.ndarray, gt_bin: np.ndarray) -> float:
+    """DIBCO F-measure in [0, 1]. Ink (value 0) is the positive class; 0 if there is nothing
+    to measure (no predicted or no true ink)."""
+    _check_pair(pred_bin, gt_bin)
+    p, g = pred_bin == 0, gt_bin == 0
+    tp = int(np.count_nonzero(p & g))
+    fp = int(np.count_nonzero(p & ~g))
+    fn = int(np.count_nonzero(~p & g))
+    if tp == 0:
+        return 0.0
+    prec, rec = tp / (tp + fp), tp / (tp + fn)
+    return float(2 * prec * rec / (prec + rec))
+
+
+def psnr(pred_bin: np.ndarray, gt_bin: np.ndarray) -> float:
+    """DIBCO PSNR in dB with both images treated as {0, 1}; capped at 100 for a perfect match."""
+    _check_pair(pred_bin, gt_bin)
+    mse = float(np.mean((pred_bin == 0) != (gt_bin == 0)))
+    return 100.0 if mse == 0 else float(min(100.0, 10 * np.log10(1.0 / mse)))
 
 
 def upright_rotation_k(rect_quad: np.ndarray, gt_quad: np.ndarray) -> int:

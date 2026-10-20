@@ -194,8 +194,14 @@ binarize:
   tuned:
     windows: [15, 31, 61]
     k: 0.2
-    min_component_px: 6
-    close_ksize: 2
+    r: 128
+    min_local_std: 0          # > 0: pixels whose local std is below this are forced to paper (to tune on DIBCO)
+    min_component_px: 6       # ink specks smaller than this are removed
+    close_ksize: 0            # closing that repairs broken strokes (< 2 = off). Off: on sharp print it
+                              # merges neighbouring letters (F 90 -> 75 on a test page); DIBCO tuning decides
+    remove_border_lines: true # drop thin lines along the crop edge (desk / shadow left by rectification)
+    border_line_max_thick_frac: 0.01
+    border_line_min_len_frac: 0.3
 
 eval:
   iou_thresh: 0.5
