@@ -8,6 +8,7 @@ Member B owns this file.  Runs everything on a split and writes the report.
         [--set key=value ...]    # config overrides, e.g. --set cascade.mode=heuristic_only
         [--limit N] [--workers N] [--gallery 12]
     python -m docscan.eval.benchmark --dibco --run-id d1     # illumination x binarization grid
+    python -m docscan.eval.benchmark --compare r_full r_heur --run-id abl1   # ablation table
 
 Writes results/<run_id>/metrics.json and results/<run_id>/report.md (PLAN B6).
 Per-document metrics are computed in memory through process_scene(..., on_doc=...);
@@ -320,6 +321,53 @@ def to_markdown(run: dict) -> str:
 
 
 # ----------------------------------------------------------------------------
+# ablations: compare finished runs
+# ----------------------------------------------------------------------------
+def _scene_counts(run: dict) -> Dict[str, np.ndarray]:
+    return {r["scene_id"]: np.array([r["eval"]["tp"], r["eval"]["fp"], r["eval"]["fn"]], np.float64)
+            for r in run["scenes"]}
+
+
+def paired_f1_diff(base: dict, other: dict, seed: int = 0, n_boot: int = N_BOOT) -> dict:
+    """Detection F1 of `other` minus `base` over the scenes both ran, with a paired bootstrap
+    CI (the same resampled scenes for both runs, so scene difficulty cancels out)."""
+    a, b = _scene_counts(base), _scene_counts(other)
+    ids = sorted(set(a) & set(b))
+    if not ids:
+        return {"n_scenes": 0}
+    A, B = np.stack([a[i] for i in ids]), np.stack([b[i] for i in ids])
+    diff = float(_prf_from(*B.sum(0)) - _prf_from(*A.sum(0)))
+    idx = np.random.default_rng(seed).integers(0, len(ids), size=(n_boot, len(ids)))
+    boots = _prf_from(*B[idx].sum(1).T) - _prf_from(*A[idx].sum(1).T)
+    lo, hi = np.percentile(boots, [2.5, 97.5])
+    return {"n_scenes": len(ids), "diff": diff, "ci95": [float(lo), float(hi)]}
+
+
+def compare_runs(run_ids: Sequence[str], results_root: Path, seed: int = 0) -> str:
+    """Side-by-side table of finished runs (the first one is the baseline for the differences)."""
+    runs = [read_json(results_root / r / "metrics.json") for r in run_ids]
+    L = ["# Ablation: " + " vs ".join(f"`{r}`" for r in run_ids), "",
+         "| run | overrides | det P | det R | det F1 | F1 vs first (95% CI) | T0 F1 | T1 F1 | T2 F1 | rej F1 | cand recall |",
+         "|---|---|---|---|---|---|---|---|---|---|---|"]
+    for rid, run in zip(run_ids, runs):
+        d = run["summary"]["detection"]
+        dd, bt = d["detection"], d["by_tier"]
+        cmp = paired_f1_diff(runs[0], run, seed) if run is not runs[0] else None
+        cell = (f"{cmp['diff']:+.3f} ({cmp['ci95'][0]:+.3f}, {cmp['ci95'][1]:+.3f})" if cmp and cmp.get("n_scenes") else "-")
+        tier = [_f(bt[t]["detection"]["f1"]) if bt[t]["n_scenes"] else "-" for t in TIERS]
+        L.append(f"| {rid} | {', '.join(run['args']['set']) or '-'} | {_f(dd['precision'])} | {_f(dd['recall'])} | "
+                 f"{_f(dd['f1'])} | {cell} | {' | '.join(tier)} | {_f(d['rejection']['f1'])} | {_f(d['candidate_recall'])} |")
+    stages = sorted({k for run in runs for k in run["summary"].get("ocr_cer", {})})
+    if stages:
+        L += ["", "Mean OCR CER by stage:", "", "| run | " + " | ".join(stages) + " |", "|---|" + "---|" * len(stages)]
+        for rid, run in zip(run_ids, runs):
+            oc = run["summary"].get("ocr_cer", {})
+            L.append(f"| {rid} | " + " | ".join(_f(oc[k].get("mean")) if k in oc else "-" for k in stages) + " |")
+    L += ["", "A difference whose CI includes 0 is not distinguishable from noise on these scenes."]
+    return "\n".join(L) + "\n"
+
+
+# ----------------------------------------------------------------------------
 # CLI
 # ----------------------------------------------------------------------------
 def parse_overrides(items: Sequence[str]) -> dict:
@@ -404,9 +452,17 @@ def main(argv=None) -> None:
     ap.add_argument("--gallery", type=int, default=12, help="scenes whose images are saved")
     ap.add_argument("--no-ocr", action="store_true", help="skip the OCR check (it is the slow part)")
     ap.add_argument("--dibco", action="store_true", help="run the DIBCO binarization table instead")
+    ap.add_argument("--compare", nargs="+", metavar="RUN_ID",
+                    help="compare finished runs (first = baseline); writes results/<run-id>/ablation.md")
     a = ap.parse_args(argv)
 
     cfg = load_config(a.config, overrides=parse_overrides(a.set))
+    if a.compare:
+        md = compare_runs(a.compare, resolve_path(cfg.paths.results_root), int(cfg.seed))
+        out = ensure_dir(resolve_path(cfg.paths.results_root) / a.run_id)
+        (out / "ablation.md").write_text(md)
+        print(md)
+        return
     if a.dibco:
         from . import dibco_experiment
         tune_json = resolve_path(cfg.paths.results_root) / "dibco" / "tune.json"

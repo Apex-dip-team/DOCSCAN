@@ -93,3 +93,16 @@ def test_ocr_by_stage_in_report(setup):
     assert {"bbox_crop", "rectified", "illum", "bin_otsu", "bin_tuned"} <= set(stages)
     assert all(v["n"] == 2 for v in stages.values())          # the fixture has 2 text documents
     assert "## 6. OCR character error rate" in (results / "r_ocr" / "report.md").read_text()
+
+
+def test_compare_runs_with_paired_difference(setup):
+    root, cfg, results = setup
+    bm.run_benchmark(root, "r_a", cfg, oracle=True, stages="detect")
+    cfg_b = load_config(overrides={"paths.results_root": str(results), "cascade.mode": "heuristic_only"})
+    bm.run_benchmark(root, "r_b", cfg_b, stages="detect", overrides=["cascade.mode=heuristic_only"])
+    assert json.loads((results / "r_b" / "metrics.json").read_text())["config"]["cascade"]["mode"] == "heuristic_only"
+    same = bm.paired_f1_diff(*(json.loads((results / r / "metrics.json").read_text()) for r in ("r_a", "r_a")))
+    assert same["diff"] == 0.0 and same["ci95"] == [0.0, 0.0] and same["n_scenes"] == 3
+    md = bm.compare_runs(["r_a", "r_b"], results)
+    assert "| r_a |" in md and "| r_b |" in md and "cascade.mode=heuristic_only" in md
+    assert md.count("\n| r_") == 2
