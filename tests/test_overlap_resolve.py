@@ -123,3 +123,9 @@ def test_complete_quad_by_line_extension(poly, ok):
     assert (q is not None) == ok
     if ok:
         assert quad_iou(q, np.array([[0, 0], [100, 0], [100, 80], [0, 80]], np.float32)) > 0.99
+
+
+def test_complete_quad_rejects_a_corner_far_outside_the_image():
+    # about 96% of this quad is inside a 1000 x 1000 image, but one corner sits 15% above it
+    poly = np.array([[100, 100], [600, -150], [900, 900], [100, 900]], np.float64)
+    assert rs.complete_quad_by_line_extension(poly, (1000, 1000)) is None

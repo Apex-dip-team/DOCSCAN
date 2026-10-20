@@ -166,6 +166,11 @@ def complete_quad_by_line_extension(poly: np.ndarray, scene_hw: Tuple[int, int],
     clipped, _ = cv2.intersectConvexConvex(q, np.array([[0, 0], [w, 0], [w, h], [0, h]], np.float32))
     if clipped < 0.9 * quad_area(q):
         return None
+    # mostly inside can still mean one long corner far outside: keep corners within the 10%
+    # margin validate_detections allows
+    if not (np.all(q[:, 0] > -0.1 * w) and np.all(q[:, 0] < 1.1 * w)
+            and np.all(q[:, 1] > -0.1 * h) and np.all(q[:, 1] < 1.1 * h)):
+        return None
     return q
 
 
