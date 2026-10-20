@@ -1,6 +1,5 @@
 """
 Member B owns this file. Quality metrics for rectified / enhanced / binarized documents.
-(residual_skew_deg is still a stub.)
 
 PUBLIC CONTRACT (B-internal, listed so A knows they exist):
     fmeasure(pred_bin, gt_bin) -> float          # ink (0) is the positive class
@@ -108,5 +107,33 @@ def residual_skew_from_gt(H: np.ndarray, gt_quad: np.ndarray) -> float:
     return float(np.mean(np.abs((ang + 45.0) % 90.0 - 45.0)))
 
 
-def residual_skew_deg(gray):
-    raise NotImplementedError("Member B: implement (PLAN B5)")
+def _profile_score(ink: np.ndarray, angle: float) -> float:
+    """How sharp the row profile is after turning the ink by -angle: text lines that are
+    exactly horizontal give tall peaks and empty gaps, i.e. a high normalised variance."""
+    h, w = ink.shape
+    M = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), -angle, 1.0)
+    rows = cv2.warpAffine(ink, M, (w, h), flags=cv2.INTER_LINEAR, borderValue=0).sum(axis=1)
+    return float(rows.var() / (rows.mean() ** 2 + 1e-9))
+
+
+def residual_skew_deg(gray: np.ndarray, max_angle: float = 10.0, step: float = 0.25,
+                      max_side: int = 600) -> float:
+    """GT-free skew estimate (degrees, in [-max_angle, max_angle]) by the projection-profile
+    method. Also tries the page turned by 90 degrees, since a rectified crop may be sideways.
+    Used on real photos, where there is no GT for residual_skew_from_gt. 0.0 if there's no ink."""
+    g = _gray(gray)
+    s = min(1.0, max_side / max(g.shape))
+    if s < 1:
+        g = cv2.resize(g, (max(1, round(g.shape[1] * s)), max(1, round(g.shape[0] * s))), interpolation=cv2.INTER_AREA)
+    _, ink = cv2.threshold(g, 0, 1, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    ink = ink.astype(np.float32)
+    if ink.sum() == 0 or ink.mean() > 0.5:   # blank, or not a dark-on-light page
+        return 0.0
+    angles = np.arange(-max_angle, max_angle + 1e-9, step)
+    best_score, best_angle = -1.0, 0.0
+    for img in (ink, np.ascontiguousarray(np.rot90(ink))):
+        scores = [_profile_score(img, a) for a in angles]
+        i = int(np.argmax(scores))
+        if scores[i] > best_score:
+            best_score, best_angle = scores[i], float(angles[i])
+    return best_angle
