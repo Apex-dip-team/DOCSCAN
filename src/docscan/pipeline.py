@@ -1,5 +1,5 @@
 """
-docscan.pipeline -- end-to-end glue. Owner: B (already working with the stubs).
+docscan.pipeline -- end-to-end glue. Owner: B.
 
     process_scene(scene_path, cfg, out_dir, detections_override=None, *,
                   save_images=True, on_doc=None, enhance=True) -> PipelineResult

@@ -36,6 +36,7 @@ from ..io_utils import ensure_dir, read_image, read_json, write_json
 from ..pipeline import process_scene, processed_size
 from ..types import TIERS, SceneAnnotation, detection_from_dict
 from .detection_metrics import aggregate, evaluate_scene
+from .dibco_experiment import _init_worker
 from .enhance_metrics import aspect_ratio_err, rectification_ssim, residual_skew_from_gt, upright_rotation_k
 from .ocr_eval import cer, run_ocr, tesseract_available
 
@@ -156,16 +157,6 @@ def run_scene(json_path, cfg, out_root, oracle: bool, stages: str, save_images: 
     rec["eval"] = ev
     rec["peak_rss_mb"] = _peak_rss_mb()
     return rec
-
-
-def _init_worker() -> None:
-    """One job per process: cap OpenCV's and numpy's own threads, or N workers x M threads
-    oversubscribe the CPU. (Setting OMP_NUM_THREADS here would be too late: the BLAS thread
-    pool already exists once numpy is imported; threadpoolctl changes it at runtime.)"""
-    import cv2
-    from threadpoolctl import threadpool_limits
-    cv2.setNumThreads(1)
-    threadpool_limits(1)
 
 
 def _run_one(args) -> dict:
