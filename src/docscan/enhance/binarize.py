@@ -12,7 +12,7 @@ specks removed, small gaps in strokes closed, page-edge lines dropped).
 """
 from __future__ import annotations
 
-from typing import Dict
+from typing import Dict, Optional
 
 import cv2
 import numpy as np
@@ -83,15 +83,28 @@ def remove_border_lines(ink: np.ndarray, max_thick_frac: float, min_len_frac: fl
     return ink & ~drop[lab]
 
 
-def tuned_ink(gray: np.ndarray, t) -> np.ndarray:
-    """Multi-scale Sauvola + majority vote + cleanup (parameters in cfg.binarize.tuned)."""
+def tuned_ink(gray: np.ndarray, t, cache: Optional[dict] = None) -> np.ndarray:
+    """Multi-scale Sauvola + majority vote + cleanup (parameters in cfg.binarize.tuned).
+    `cache` (a dict kept by the caller for ONE image) lets a parameter search reuse the
+    Sauvola masks and local-std maps instead of recomputing them for every combination."""
+    cache = {} if cache is None else cache
+
+    def sauvola(w):
+        key = ("sauvola", int(w), float(t.k), float(t.get("r", 128)))
+        if key not in cache:
+            cache[key] = sauvola_ink(gray, w, t.k, t.get("r", 128))
+        return cache[key]
+
     windows = [int(w) for w in t.windows]
-    votes = sum(sauvola_ink(gray, w, t.k, t.get("r", 128)).astype(np.uint8) for w in windows)
+    votes = sum(sauvola(w).astype(np.uint8) for w in windows)
     ink = votes * 2 > len(windows)  # strict majority
     min_std = float(t.get("min_local_std", 0))
     if min_std > 0:
         # nothing that varies this little is writing: stops Sauvola inventing specks on blank paper
-        ink &= _local_std(gray, windows[len(windows) // 2]) >= min_std
+        w_mid = windows[len(windows) // 2]
+        if ("std", w_mid) not in cache:
+            cache[("std", w_mid)] = _local_std(gray, w_mid)
+        ink &= cache[("std", w_mid)] >= min_std
     ink = remove_small_components(ink, int(t.min_component_px))
     c = int(t.close_ksize)
     if c >= 2:
