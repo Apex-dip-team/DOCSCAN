@@ -2,7 +2,7 @@
 docscan.pipeline -- end-to-end glue. Owner: B (already working with the stubs).
 
     process_scene(scene_path, cfg, out_dir, detections_override=None, *,
-                  save_images=True, on_doc=None) -> PipelineResult
+                  save_images=True, on_doc=None, enhance=True) -> PipelineResult
 
 Per scene:  (downscale to cfg.pipeline.max_scene_side) -> detect_all -> (resolve_overlaps on
 ALL detections) -> for each ACCEPTED document, SEQUENTIALLY:
@@ -45,14 +45,22 @@ from .viz import draw_detections
 DocCallback = Callable[[Detection, RectifiedDoc, EnhancedDoc, Dict[str, BinarizedDoc]], None]
 
 
+def processed_size(w: int, h: int, max_side: int) -> Tuple[int, int]:
+    """Size a w x h scene is processed at (long side <= max_side). The benchmark uses this to
+    put ground-truth quads in the same frame as the detections."""
+    s = min(1.0, max_side / max(h, w))
+    if s >= 1.0:
+        return w, h
+    return max(1, int(round(w * s))), max(1, int(round(h * s)))
+
+
 def _limit_scene_size(scene: np.ndarray, max_side: int) -> Tuple[np.ndarray, float, float]:
     """Downscale so the long side is <= max_side (PLAN section 2 memory rule).
     Returns (scene, sx, sy) with processed = original * (sx, sy)."""
     h, w = scene.shape[:2]
-    s = min(1.0, max_side / max(h, w))
-    if s >= 1.0:
+    nw, nh = processed_size(w, h, max_side)
+    if (nw, nh) == (w, h):
         return scene, 1.0, 1.0
-    nw, nh = max(1, int(round(w * s))), max(1, int(round(h * s)))
     small = cv2.resize(scene, (nw, nh), interpolation=cv2.INTER_AREA)  # AREA avoids aliasing
     return small, nw / w, nh / h
 
@@ -65,7 +73,8 @@ def _scale_detection(d: Detection, sx: float, sy: float) -> Detection:
 
 
 def process_scene(scene_path, cfg, out_dir, detections_override=None, *,
-                  save_images: bool = True, on_doc: Optional[DocCallback] = None) -> PipelineResult:
+                  save_images: bool = True, on_doc: Optional[DocCallback] = None,
+                  enhance: bool = True) -> PipelineResult:
     """Run the whole pipeline on one scene image and write its outputs.
 
     detections_override: optional List[Detection] in ORIGINAL scene coordinates that replaces
@@ -74,6 +83,7 @@ def process_scene(scene_path, cfg, out_dir, detections_override=None, *,
     save_images: False skips overlay.jpg and the per-document PNGs (benchmark runs).
     on_doc: optional DocCallback; its run time is reported as timings_s["on_doc"] and is
         NOT included in timings_s["total"].
+    enhance: False stops after the detections are written (detection-only benchmark runs).
     """
     t0 = time.perf_counter()
     scene_path = Path(scene_path)
@@ -112,7 +122,7 @@ def process_scene(scene_path, cfg, out_dir, detections_override=None, *,
 
     records: List[DocRecord] = []
     cb_time = 0.0
-    for det in accepted:
+    for det in (accepted if enhance else []):
         tt: Dict[str, float] = {}
         t = time.perf_counter()
         rect = rectify(scene, det, cfg)
