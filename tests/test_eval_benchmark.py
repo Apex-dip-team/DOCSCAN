@@ -16,7 +16,7 @@ def setup(tmp_path):
 
 def test_oracle_run_writes_metrics_and_report(setup):
     root, cfg, results = setup
-    bm.run_benchmark(root, "r_oracle", cfg, oracle=True, limit=3, gallery=1)
+    bm.run_benchmark(root, "r_oracle", cfg, oracle=True, limit=3, gallery=1, ocr=False)
     out = results / "r_oracle"
     assert (out / "metrics.json").exists() and (out / "report.md").exists()
     m = json.loads((out / "metrics.json").read_text())
@@ -49,7 +49,7 @@ def test_a_crashing_scene_is_recorded_not_fatal(setup, monkeypatch):
         return real(path, *a, **k)
 
     monkeypatch.setattr(bm, "process_scene", flaky)
-    run = bm.run_benchmark(root, "r_fail", cfg, oracle=True)
+    run = bm.run_benchmark(root, "r_fail", cfg, oracle=True, ocr=False)
     failed = run["summary"]["failed_scenes"]
     assert [f["scene_id"] for f in failed] == ["fx_001"] and "boom" in failed[0]["error"]
     det = run["summary"]["detection"]["detection"]
@@ -61,3 +61,34 @@ def test_parse_overrides():
         {"cascade.mode": "heuristic_only", "overlap.enabled": True, "eval.iou_thresh": 0.7}
     with pytest.raises(SystemExit):
         bm.parse_overrides(["nonsense"])
+
+
+def _rec(tier, tp, fp, fn, rows, cer=None):
+    docs = [{"cer": {"illum": c}} for c in (cer or [])]
+    return {"tier": tier, "docs": docs,
+            "eval": {"tp": tp, "fp": fp, "fn": fn,
+                     "cand_rows": [{"label": y, "accepted": a, "decided_by": "ml"} for y, a in rows]}}
+
+
+def test_bootstrap_intervals():
+    recs = [_rec("T0", 3, 0, 1, [(1, True), (0, False), (-1, True)], [0.1, 0.3]),
+            _rec("T0", 2, 1, 0, [(1, True), (0, True)], [0.2]),
+            _rec("T1", 1, 0, 2, [(1, False), (1, True)])]
+    ci = bm.bootstrap(recs, seed=0)
+    tp, fp, fn = 6, 1, 3                                       # point estimate on all scenes
+    f1 = 2 * (tp / (tp + fp)) * (tp / (tp + fn)) / ((tp / (tp + fp)) + (tp / (tp + fn)))
+    assert ci["detection_f1"][0] <= f1 <= ci["detection_f1"][1]
+    assert set(ci["detection_f1_by_tier"]) == {"T0", "T1"}
+    assert 0.1 <= ci["mean_cer"]["illum"][0] <= ci["mean_cer"]["illum"][1] <= 0.3
+    same = bm.bootstrap([recs[0]] * 5, seed=0)                 # no variation -> zero-width interval
+    assert same["detection_f1"][0] == pytest.approx(same["detection_f1"][1])
+
+
+@pytest.mark.skipif(not bm.tesseract_available(), reason="Tesseract is not installed")
+def test_ocr_by_stage_in_report(setup):
+    root, cfg, results = setup
+    run = bm.run_benchmark(root, "r_ocr", cfg, oracle=True, limit=1, gallery=0)
+    stages = run["summary"]["ocr_cer"]
+    assert {"bbox_crop", "rectified", "illum", "bin_otsu", "bin_tuned"} <= set(stages)
+    assert all(v["n"] == 2 for v in stages.values())          # the fixture has 2 text documents
+    assert "## 6. OCR character error rate" in (results / "r_ocr" / "report.md").read_text()

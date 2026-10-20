@@ -22,19 +22,24 @@ import time
 import traceback
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
-from typing import Dict, List, Sequence
+from typing import Dict, List, Optional, Sequence
 
+import cv2
 import numpy as np
 import yaml
 
 from ..config import Config, load_config, resolve_path
 from ..data.annotations import list_annotations, load_annotation, oracle_detections
-from ..geometry import quad_iou, scale_quad
+from ..geometry import quad_bbox, quad_iou, scale_quad
 from ..io_utils import ensure_dir, read_image, read_json, write_json
 from ..pipeline import process_scene, processed_size
 from ..types import TIERS, SceneAnnotation, detection_from_dict
 from .detection_metrics import aggregate, evaluate_scene
 from .enhance_metrics import aspect_ratio_err, rectification_ssim, residual_skew_from_gt, upright_rotation_k
+from .ocr_eval import cer, run_ocr, tesseract_available
+
+TEXT_SUBTYPES = ("note", "receipt")  # documents whose exact text is known (OCR check)
+N_BOOT = 1000
 
 
 # ----------------------------------------------------------------------------
@@ -71,12 +76,34 @@ def _failed_eval(ann: SceneAnnotation, cfg) -> dict:
 class DocScorer:
     """on_doc callback: scores each accepted document against the GT document it overlaps most."""
 
-    def __init__(self, ann: SceneAnnotation, cfg):
-        self.cfg = cfg
+    def __init__(self, ann: SceneAnnotation, cfg, ocr: bool = False):
+        self.cfg, self.ann, self.ocr = cfg, ann, ocr
         thr, vis = float(cfg.eval.iou_thresh), float(cfg.eval.min_visible_fraction)
         self.thr = thr
         self.gt = [o for o in ann.objects if o.kind == "document" and o.visible_fraction >= vis]
         self.docs: List[dict] = []
+        self._scene: Optional[np.ndarray] = None
+
+    def _bbox_crop(self, quad: np.ndarray) -> np.ndarray:
+        """The no-processing baseline: the axis-aligned box around the GT quad, in gray."""
+        if self._scene is None:
+            img = read_image(self.ann.image_path)
+            if img.shape[1::-1] != (self.ann.width, self.ann.height):  # same frame as the scaled GT
+                img = cv2.resize(img, (self.ann.width, self.ann.height), interpolation=cv2.INTER_AREA)
+            self._scene = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        x0, y0, x1, y1 = quad_bbox(quad)
+        h, w = self._scene.shape
+        return self._scene[max(0, y0):min(h, y1), max(0, x0):min(w, x1)]
+
+    def _ocr_by_stage(self, o, rect, enh, bins, k: int) -> Dict[str, float]:
+        """CER after each stage, all read at the GT orientation (so only the image quality varies)."""
+        d = np.asarray(o.quad[1], np.float64) - np.asarray(o.quad[0], np.float64)  # page top edge
+        k_box = int(round(np.degrees(np.arctan2(d[1], d[0])) / 90.0)) % 4           # nearest quarter turn
+        stages = {"bbox_crop": (self._bbox_crop(o.quad), k_box),
+                  "rectified": (cv2.cvtColor(rect.image, cv2.COLOR_BGR2GRAY), k),
+                  "illum": (enh.gray, k)}
+        stages.update({f"bin_{m}": (b.binary, k) for m, b in bins.items()})
+        return {name: cer(o.text, run_ocr(img, self.cfg, kk)[0]) for name, (img, kk) in stages.items()}
 
     def __call__(self, det, rect, enh, bins) -> None:
         if not self.gt:
@@ -94,14 +121,17 @@ class DocScorer:
             tpl = read_image(o.template_path)
             m["ssim"] = rectification_ssim(rect.image, tpl, k)
             m["aspect_err"] = aspect_ratio_err(rect.image.shape[1::-1], tpl.shape[1::-1], k)
+        if self.ocr and o.text and o.subtype in TEXT_SUBTYPES:
+            m["cer"] = self._ocr_by_stage(o, rect, enh, bins, k)
         self.docs.append(m)
 
 
-def run_scene(json_path, cfg, out_root, oracle: bool, stages: str, save_images: bool) -> dict:
+def run_scene(json_path, cfg, out_root, oracle: bool, stages: str, save_images: bool,
+              ocr: bool = False) -> dict:
     """Pipeline + metrics for one annotated scene. Never raises: a crash is recorded instead."""
     ann = load_annotation(json_path)
     gt = _scaled_annotation(ann, cfg)
-    scorer = DocScorer(gt, cfg)
+    scorer = DocScorer(gt, cfg, ocr=ocr)
     rec: Dict = {"scene_id": ann.scene_id, "tier": ann.tier, "ok": True, "docs": [], "timings_s": {}}
     try:
         res = process_scene(ann.image_path, cfg, out_root, oracle_detections(ann) if oracle else None,
@@ -133,8 +163,8 @@ def _init_worker() -> None:
 
 
 def _run_one(args) -> dict:
-    json_path, cfg_dict, out_root, oracle, stages, save = args
-    return run_scene(json_path, Config(cfg_dict), out_root, oracle, stages, save)
+    json_path, cfg_dict, out_root, oracle, stages, save, ocr = args
+    return run_scene(json_path, Config(cfg_dict), out_root, oracle, stages, save, ocr)
 
 
 # ----------------------------------------------------------------------------
@@ -148,7 +178,59 @@ def _stats(values: Sequence[float]) -> dict:
             "p90": float(np.percentile(v, 90))}
 
 
-def summarize(records: List[dict]) -> dict:
+def _prf_from(tp, fp, fn):
+    """Same formulas as detection_metrics (max(n, 1) denominators)."""
+    p, r = tp / np.maximum(tp + fp, 1), tp / np.maximum(tp + fn, 1)
+    return 2 * p * r / np.maximum(p + r, 1e-9)
+
+
+def bootstrap(records: List[dict], seed: int, n_boot: int = N_BOOT) -> dict:
+    """95% confidence intervals by resampling SCENES with replacement. Counts are summed per
+    resample, so the numbers match aggregate() exactly on the full set."""
+    if not records:
+        return {}
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, len(records), size=(n_boot, len(records)))
+
+    def ci(vals):
+        lo, hi = np.percentile(vals, [2.5, 97.5])
+        return [float(lo), float(hi)]
+
+    def counts(evs):
+        det = np.array([[e["tp"], e["fp"], e["fn"]] for e in evs], np.float64).reshape(-1, 3)
+        rej = np.zeros((len(evs), 3))  # per scene: tp, fp, fn of the accept/reject decisions
+        for i, e in enumerate(evs):
+            for row in e["cand_rows"]:
+                y, a = row["label"], row["accepted"]
+                if y < 0:
+                    continue  # ignored (optional document or duplicate)
+                if y and a:
+                    rej[i, 0] += 1
+                elif a:
+                    rej[i, 1] += 1
+                elif y:
+                    rej[i, 2] += 1
+        return det, rej
+
+    det, rej = counts([r["eval"] for r in records])
+    out = {"detection_f1": ci(_prf_from(*det[idx].sum(1).T)), "rejection_f1": ci(_prf_from(*rej[idx].sum(1).T)),
+           "detection_f1_by_tier": {}, "mean_cer": {}}
+    tiers = np.array([r["tier"] for r in records])
+    for t in TIERS:
+        sel = np.flatnonzero(tiers == t)
+        if sel.size:
+            sub = rng.integers(0, sel.size, size=(n_boot, sel.size))
+            out["detection_f1_by_tier"][t] = ci(_prf_from(*det[sel][sub].sum(1).T))
+    stages = sorted({k for r in records for d in r["docs"] for k in d.get("cer", {})})
+    for st in stages:  # mean CER over documents, resampling whole scenes
+        sums = np.array([sum(d["cer"][st] for d in r["docs"] if st in d.get("cer", {})) for r in records])
+        cnts = np.array([sum(1 for d in r["docs"] if st in d.get("cer", {})) for r in records])
+        S, C = sums[idx].sum(1), cnts[idx].sum(1)
+        out["mean_cer"][st] = ci(S[C > 0] / C[C > 0])
+    return out
+
+
+def summarize(records: List[dict], seed: int = 0) -> dict:
     docs = [d for r in records for d in r["docs"]]
     full = [d for d in docs if d["visible_fraction"] >= 1.0]
     part = [d for d in docs if d["visible_fraction"] < 1.0]
@@ -159,6 +241,9 @@ def summarize(records: List[dict]) -> dict:
                               "ssim_partly_covered": _stats([d.get("ssim") for d in part]),
                               "aspect_err": _stats([d.get("aspect_err") for d in docs]),
                               "skew_gt_deg": _stats([d["skew_gt_deg"] for d in docs])},
+            "ocr_cer": {st: _stats([d["cer"][st] for d in docs if st in d.get("cer", {})])
+                        for st in sorted({k for d in docs for k in d.get("cer", {})})},
+            "ci95": bootstrap(records, seed),
             "runtime": {"total_s_per_scene": _stats(totals),
                         "peak_rss_mb": max((r["peak_rss_mb"] for r in records), default=0.0)},
             "failed_scenes": [{"scene_id": r["scene_id"], "error": r["error"].strip().splitlines()[-1]}
@@ -180,17 +265,23 @@ def to_markdown(run: dict) -> str:
         L += [f"**{len(s['failed_scenes'])} scene(s) failed** (counted as missed): "
               + ", ".join(f["scene_id"] for f in s["failed_scenes"]), ""]
     L += ["## 1. Detection (IoU >= %.2f)" % run["config"]["eval"]["iou_thresh"], "",
-          "| tier | scenes | P | R | F1 | TP | FP | FN | exact count | corner err (diag) | edge angle err (deg) |",
-          "|---|---|---|---|---|---|---|---|---|---|---|"]
+          "| tier | scenes | P | R | F1 | F1 95% CI | TP | FP | FN | exact count | corner err (diag) | edge angle err (deg) |",
+          "|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    ci = s.get("ci95", {})
+    ci_of = {"all": ci.get("detection_f1"), **ci.get("detection_f1_by_tier", {})}
     rows = [("all", det["n_scenes"], det["detection"])] + \
            [(t, det["by_tier"][t]["n_scenes"], det["by_tier"][t]["detection"]) for t in TIERS if det["by_tier"][t]["n_scenes"]]
     for name, n, d in rows:
-        L.append(f"| {name} | {n} | {_f(d['precision'])} | {_f(d['recall'])} | {_f(d['f1'])} | {d['tp']} | {d['fp']} | "
+        c = ci_of.get(name)
+        L.append(f"| {name} | {n} | {_f(d['precision'])} | {_f(d['recall'])} | {_f(d['f1'])} | "
+                 f"{f'{c[0]:.3f}-{c[1]:.3f}' if c else '-'} | {d['tp']} | {d['fp']} | "
                  f"{d['fn']} | {_f(d['exact_count_acc'])} | {_f(d['mean_corner_err_norm'], 4)} | {_f(d['mean_edge_angle_err_deg'], 2)} |")
     r = det["rejection"]
     L += ["", f"Candidate recall (ceiling for the cascade): {_f(det['candidate_recall'])}", "",
           "## 2. Rejection cascade", "",
-          f"P {_f(r['precision'])} | R {_f(r['recall'])} | F1 {_f(r['f1'])} | TP {r['tp']} FP {r['fp']} FN {r['fn']} TN {r['tn']}", "",
+          f"P {_f(r['precision'])} | R {_f(r['recall'])} | F1 {_f(r['f1'])}"
+          + (f" (95% CI {ci['rejection_f1'][0]:.3f}-{ci['rejection_f1'][1]:.3f})" if ci.get("rejection_f1") else "")
+          + f" | TP {r['tp']} FP {r['fp']} FN {r['fn']} TN {r['tn']}", "",
           "| stage | decisions | accuracy |", "|---|---|---|"]
     L += [f"| {k} | {v['n']} | {_f(v['acc']) if v['n'] else '-'} |" for k, v in r["by_stage"].items()]
     if a["stages"] == "all":
@@ -201,6 +292,16 @@ def to_markdown(run: dict) -> str:
                            ("skew_gt_deg", "residual skew from GT (deg)")):
             st = rc[key]
             L.append(f"| {label} | {st['n']} | {_f(st.get('median'))} | {_f(st.get('p90'))} |")
+    if s.get("ocr_cer"):
+        order = ["bbox_crop", "rectified", "illum"] + sorted(k for k in s["ocr_cer"] if k.startswith("bin_"))
+        L += ["", "## 6. OCR character error rate by stage (note / receipt documents, GT orientation)", "",
+              "| stage | docs | mean CER | 95% CI | median CER |", "|---|---|---|---|---|"]
+        for k in order:
+            st, c = s["ocr_cer"].get(k), ci.get("mean_cer", {}).get(k)
+            if st and st["n"]:
+                L.append(f"| {k} | {st['n']} | {_f(st['mean'])} | {f'{c[0]:.3f}-{c[1]:.3f}' if c else '-'} | {_f(st['median'])} |")
+    elif a["stages"] == "all":
+        L += ["", "## 6. OCR", "", "Skipped (--no-ocr, or Tesseract is not installed)."]
     rt = s["runtime"]
     st = rt["total_s_per_scene"]
     L += ["", "## 7. Runtime", "",
@@ -225,14 +326,15 @@ def parse_overrides(items: Sequence[str]) -> dict:
 
 
 def run_benchmark(split_root, run_id: str, cfg, *, oracle=False, stages="all", limit=None,
-                  workers=1, gallery=12, overrides: Sequence[str] = ()) -> dict:
+                  workers=1, gallery=12, overrides: Sequence[str] = (), ocr: bool = True) -> dict:
     split_root = Path(split_root)
     jsons = list_annotations(split_root)[:limit] if limit else list_annotations(split_root)
     if not jsons:
         raise SystemExit(f"no annotations under {split_root}/annotations")
     out = ensure_dir(resolve_path(cfg.paths.results_root) / run_id)
     scenes_dir = ensure_dir(out / "scenes")
-    jobs = [(str(j), cfg.to_dict(), str(scenes_dir), oracle, stages, i < gallery and stages == "all")
+    ocr = ocr and stages == "all" and tesseract_available()
+    jobs = [(str(j), cfg.to_dict(), str(scenes_dir), oracle, stages, i < gallery and stages == "all", ocr)
             for i, j in enumerate(jsons)]
     t0 = time.perf_counter()
     if workers > 1:
@@ -241,9 +343,9 @@ def run_benchmark(split_root, run_id: str, cfg, *, oracle=False, stages="all", l
     else:
         records = [_run_one(j) for j in jobs]
     run = {"args": {"run_id": run_id, "split_root": str(split_root), "oracle": oracle, "stages": stages,
-                    "limit": limit, "workers": workers, "set": list(overrides)},
+                    "limit": limit, "workers": workers, "set": list(overrides), "ocr": ocr},
            "config": cfg.to_dict(), "wall_time_s": time.perf_counter() - t0,
-           "summary": summarize(records), "scenes": records}
+           "summary": summarize(records, int(cfg.seed)), "scenes": records}
     write_json(out / "metrics.json", run)
     (out / "report.md").write_text(to_markdown(run))
     return run
@@ -261,6 +363,7 @@ def main(argv=None) -> None:
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--gallery", type=int, default=12, help="scenes whose images are saved")
+    ap.add_argument("--no-ocr", action="store_true", help="skip the OCR check (it is the slow part)")
     ap.add_argument("--dibco", action="store_true", help="run the DIBCO binarization table instead")
     a = ap.parse_args(argv)
 
@@ -275,7 +378,7 @@ def main(argv=None) -> None:
         return
     split_root = Path(a.split_root) if a.split_root else resolve_path(cfg.paths.data_root) / "synth" / a.split
     run = run_benchmark(split_root, a.run_id, cfg, oracle=a.oracle, stages=a.stages, limit=a.limit,
-                        workers=a.workers, gallery=a.gallery, overrides=a.set)
+                        workers=a.workers, gallery=a.gallery, overrides=a.set, ocr=not a.no_ocr)
     print(to_markdown(run))
     print(f"-> {resolve_path(cfg.paths.results_root) / a.run_id}  ({run['wall_time_s']:.0f} s)")
 
