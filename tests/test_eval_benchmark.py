@@ -28,6 +28,7 @@ def test_oracle_run_writes_metrics_and_report(setup):
     assert len(list((out / "scenes").rglob("*.png"))) > 0                 # gallery scene has images
     assert len({p.parent.name for p in (out / "scenes").rglob("*.png")}) == 1   # ... only that one
     assert "ORACLE" in (out / "report.md").read_text()
+    assert (out / "gallery.jpg").exists() and "gallery.jpg" in (out / "report.md").read_text()
 
 
 def test_detect_only_run_writes_no_images(setup):

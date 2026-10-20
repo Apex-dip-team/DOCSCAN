@@ -158,8 +158,13 @@ def run_scene(json_path, cfg, out_root, oracle: bool, stages: str, save_images: 
 
 
 def _init_worker() -> None:
+    """One job per process: cap OpenCV's and numpy's own threads, or N workers x M threads
+    oversubscribe the CPU. (Setting OMP_NUM_THREADS here would be too late: the BLAS thread
+    pool already exists once numpy is imported; threadpoolctl changes it at runtime.)"""
     import cv2
-    cv2.setNumThreads(1)  # one scene per process; library threads would oversubscribe the CPU
+    from threadpoolctl import threadpool_limits
+    cv2.setNumThreads(1)
+    threadpool_limits(1)
 
 
 def _run_one(args) -> dict:
@@ -304,6 +309,9 @@ def to_markdown(run: dict) -> str:
         L += ["", "## 6. OCR", "", "Skipped (--no-ocr, or Tesseract is not installed)."]
     rt = s["runtime"]
     st = rt["total_s_per_scene"]
+    if run.get("gallery"):
+        L += ["", f"Examples: `{run['gallery']}` (overlay, then rectified | `bin_{run['config']['binarize']['primary']}` "
+              "for each document)."]
     L += ["", "## 7. Runtime", "",
           f"Per scene (pipeline only, metrics excluded): median {_f(st.get('median'), 2)} s, "
           f"90th pct {_f(st.get('p90'), 2)} s. Peak memory: {rt['peak_rss_mb']:.0f} MB"
@@ -323,6 +331,34 @@ def parse_overrides(items: Sequence[str]) -> dict:
         k, v = it.split("=", 1)
         out[k.strip()] = yaml.safe_load(v)
     return out
+
+
+def _fit(img: np.ndarray, h: int) -> np.ndarray:
+    img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR) if img.ndim == 2 else img
+    return cv2.resize(img, (max(1, round(img.shape[1] * h / img.shape[0])), h), interpolation=cv2.INTER_AREA)
+
+
+def make_gallery(scenes_dir: Path, primary: str, out_path: Path, row_h: int = 260,
+                 docs_per_row: int = 2, max_width: int = 2400) -> Optional[Path]:
+    """One row per saved scene: the detection overlay, then (rectified | binarized) pairs for
+    its first documents. Only scenes whose images were saved (the gallery ones) appear."""
+    rows = []
+    for scene in sorted(p for p in scenes_dir.iterdir() if (p / "overlay.jpg").exists()):
+        tiles = [_fit(read_image(scene / "overlay.jpg"), row_h)]
+        res = read_json(scene / "result.json")
+        for d in res["docs"][:docs_per_row]:
+            f = d["files"]
+            if "rectified" in f and f"bin_{primary}" in f:
+                tiles += [_fit(read_image(scene / f["rectified"]), row_h),
+                          _fit(cv2.imread(str(scene / f[f"bin_{primary}"]), cv2.IMREAD_GRAYSCALE), row_h)]
+        row = np.hstack([np.pad(t, ((4, 4), (4, 4), (0, 0)), constant_values=255) for t in tiles])
+        rows.append(row[:, :max_width])
+    if not rows:
+        return None
+    width = max(r.shape[1] for r in rows)
+    rows = [np.pad(r, ((0, 0), (0, width - r.shape[1]), (0, 0)), constant_values=255) for r in rows]
+    cv2.imwrite(str(out_path), np.vstack(rows), [cv2.IMWRITE_JPEG_QUALITY, 85])
+    return out_path
 
 
 def run_benchmark(split_root, run_id: str, cfg, *, oracle=False, stages="all", limit=None,
@@ -346,6 +382,9 @@ def run_benchmark(split_root, run_id: str, cfg, *, oracle=False, stages="all", l
                     "limit": limit, "workers": workers, "set": list(overrides), "ocr": ocr},
            "config": cfg.to_dict(), "wall_time_s": time.perf_counter() - t0,
            "summary": summarize(records, int(cfg.seed)), "scenes": records}
+    if stages == "all" and gallery > 0:
+        g = make_gallery(scenes_dir, str(cfg.binarize.primary), out / "gallery.jpg")
+        run["gallery"] = g.name if g else None
     write_json(out / "metrics.json", run)
     (out / "report.md").write_text(to_markdown(run))
     return run
