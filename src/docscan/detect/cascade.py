@@ -2,32 +2,31 @@
 docscan.detect.cascade -- Member A. Rejection cascade orchestration (PLAN A4).
 
     run_cascade(scene, cands, cfg, model="auto") -> List[Detection]   # features + decide
-    decide(cands, feats, cfg, model)             -> List[Detection]   # no image needed
+    decide(cands, feats, cfg, model, dl_fn=None) -> List[Detection]   # no image needed
 
 Stage 1 heuristics (reject-only) -> stage 2 classical ML (accept / reject / ambiguous) ->
-ambiguous candidates decided by p_ml >= final_accept_thresh (stage 3, the DL tie-breaker, is a
-stretch goal and not implemented yet). Then (v1.1) duplicate ACCEPTED detections are
-suppressed, and det_ids are assigned after sorting by (accepted desc, area desc).
+stage 3 DL tie-breaker for the ambiguous ones (mode "full" with cascade.dl.enabled and a head
+available; otherwise p_ml >= final_accept_thresh decides). Then (v1.1) duplicate ACCEPTED
+detections are suppressed, and det_ids are assigned after sorting by (accepted desc, area desc).
 Stateless: B's overlap stage calls this again on split proposals.
 """
 from __future__ import annotations
 
 import logging
-from typing import List, Optional, Sequence
+from typing import Callable, List, Optional, Sequence
 
 import cv2
 import numpy as np
 
 from ..geometry import quad_area, quad_iou
 from ..types import Candidate, Detection
-from . import classifier
+from . import classifier, dl_tiebreak
 from .features import FEATURE_NAMES, extract_features
 from .heuristics import heuristic_stage
 
 log = logging.getLogger("docscan.detect.cascade")
 
 MODES = ("full", "heuristic_only", "heuristic_ml")
-_dl_warned = False
 
 
 def is_duplicate(a: np.ndarray, b: np.ndarray, cfg) -> bool:
@@ -41,25 +40,27 @@ def is_duplicate(a: np.ndarray, b: np.ndarray, cfg) -> bool:
     return float(inter) / small > float(cfg.cascade.dedup_containment)
 
 
-def decide(cands: Sequence[Candidate], feats: np.ndarray, cfg, model: Optional[dict]) -> List[Detection]:
+def decide(cands: Sequence[Candidate], feats: np.ndarray, cfg, model: Optional[dict],
+           dl_fn: Optional[Callable[[List[int], np.ndarray], np.ndarray]] = None) -> List[Detection]:
     """Cascade decisions for candidates whose feature rows are given (no image needed, so the
-    trainer can replay the cascade on cached features). `model` None -> heuristic stage only."""
-    global _dl_warned
+    trainer can replay the cascade on cached features). `model` None -> heuristic stage only.
+    `dl_fn(indices, p_ml)` -> P(document) for the ambiguous candidates (stage 3), or None."""
     c = cfg.cascade
     mode = c.mode if c.mode in MODES else "full"
     if mode != c.mode:
         log.warning("unknown cascade.mode %r: using 'full'", c.mode)
     feats = np.asarray(feats, np.float32).reshape(len(cands), len(FEATURE_NAMES))
     use_ml = mode != "heuristic_only" and model is not None
-    if mode == "full" and c.dl.enabled and not _dl_warned:
-        log.warning("cascade.dl.enabled but the DL tie-breaker is not implemented: ambiguous -> p_ml")
-        _dl_warned = True
 
     reasons = [heuristic_stage(f, cd, cfg) for f, cd in zip(feats, cands)]
     survivors = [i for i, r in enumerate(reasons) if r is None]
     p = np.zeros(len(cands))
     if use_ml and survivors:
         p[survivors] = classifier.predict_proba_batch(model, feats[survivors])
+    ambiguous = [i for i in survivors if c.ml.reject_lo < p[i] < c.ml.accept_hi] if use_ml else []
+    p_dl = {}
+    if ambiguous and mode == "full" and c.dl.enabled and dl_fn is not None:
+        p_dl = dict(zip(ambiguous, (float(v) for v in dl_fn(ambiguous, p[ambiguous]))))
 
     dets: List[Detection] = []
     for i, (cd, f) in enumerate(zip(cands, feats)):
@@ -74,7 +75,10 @@ def decide(cands: Sequence[Candidate], feats: np.ndarray, cfg, model: Optional[d
                 accepted = True
             elif score <= c.ml.reject_lo:
                 accepted = False
-            else:  # ambiguous: stage 3 would decide here (stretch); fall back to the ML score
+            elif i in p_dl:  # ambiguous, decided by the DL tie-breaker
+                score, by = p_dl[i], "dl"
+                accepted = score >= c.dl.accept_thresh
+            else:  # ambiguous without stage 3: the ML score decides
                 accepted = score >= c.final_accept_thresh
         dets.append(Detection(det_id=-1, quad=np.asarray(cd.quad, np.float32).reshape(4, 2),
                               score=float(np.clip(score, 0.0, 1.0)), accepted=bool(accepted),
@@ -107,4 +111,13 @@ def run_cascade(scene: np.ndarray, cands: Sequence[Candidate], cfg, model="auto"
     if model == "auto":
         model = classifier.get_model(cfg) if cfg.cascade.mode != "heuristic_only" else None
     feats = np.stack([extract_features(scene, cd, cfg) for cd in cands])
-    return decide(cands, feats, cfg, model)
+    dl_fn = None
+    if cfg.cascade.mode == "full" and cfg.cascade.dl.enabled:
+        head = dl_tiebreak.get_head(cfg)
+        if head is not None:
+            size = int(cfg.cascade.dl.input_size)
+
+            def dl_fn(idx, p_ml):
+                thumbs = [dl_tiebreak.square_thumbnail(scene, cands[i].quad, size) for i in idx]
+                return head.predict_proba(thumbs, cfg, p_ml)
+    return decide(cands, feats, cfg, model, dl_fn)

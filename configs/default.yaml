@@ -85,11 +85,15 @@ cascade:
   dedup_iou: 0.5              # (v1.1) accepted duplicates: IoU above this ...
   dedup_containment: 0.8      # ... or intersection / smaller area above this -> keep the higher score
   dl:                         # stage 3: tie-breaker, ambiguous candidates only (STRETCH)
-    enabled: false
+    enabled: false            # measured on val (A6.1): P 0.914 -> 0.943, R 0.875 -> 0.856, F1 +0.004, +0.09 s/scene;
+                              # off by default (needs torch + a one-time weight download)
     backbone: mobilenet_v3_small
     head_path: models/cascade_dl_head.joblib
     input_size: 128
     accept_thresh: 0.5
+    weights_dir: data/cache/torch   # TORCH_HOME for the ImageNet weights (kept inside the project)
+    batch_size: 64
+    train: {cv_folds: 5, C: 1.0}    # out-of-fold p_ml picks the ambiguous TRAIN candidates; LR strength
   final_accept_thresh: 0.75   # used when dl is disabled: ambiguous -> p_ml >= this. Chosen on val
                               # (hgb, T0: P 0.929 R 0.915 at 0.75; 0.5 gives P 0.878 R 0.930)
 

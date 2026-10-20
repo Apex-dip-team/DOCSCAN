@@ -155,20 +155,22 @@ def _cands(row: dict) -> List[Candidate]:
             for i, (q, s, f) in enumerate(zip(row["quads"], row["source"], row["quad_fit"]))]
 
 
-def evaluate_rows(rows: List[dict], cfg, model: Optional[dict], mode: str) -> dict:
+def evaluate_rows(rows: List[dict], cfg, model: Optional[dict], mode: str, dl_for_row=None) -> dict:
     """Rejection P/R over all candidates (labels duplicates="ignore", -1 skipped; positive
-    prediction = accepted), per stage and per tier. Mirrors PLAN B0's rejection metric."""
-    old = cfg.cascade.mode
+    prediction = accepted), per stage and per tier. Mirrors PLAN B0's rejection metric.
+    `dl_for_row(row_index)` -> stage-3 dl_fn for that scene (mode "full" with dl enabled)."""
+    old, old_dl = cfg.cascade.mode, cfg.cascade.dl.enabled
     cfg.cascade.mode = mode
+    cfg.cascade.dl.enabled = dl_for_row is not None
     try:
         tot = {"tp": 0, "fp": 0, "fn": 0, "tn": 0}
         tiers: Dict[str, Dict[str, int]] = {}
-        stage = {"heuristic": [0, 0], "ml": [0, 0]}
-        for row in rows:
+        stage = {"heuristic": [0, 0], "ml": [0, 0], "dl": [0, 0]}
+        for ri, row in enumerate(rows):
             if len(row["quads"]) == 0:
                 continue
             cands = _cands(row)
-            dets = decide(cands, row["feats"], cfg, model)
+            dets = decide(cands, row["feats"], cfg, model, dl_for_row(ri) if dl_for_row else None)
             # decide() reorders: map back through the quad (exact copies)
             order = {tuple(np.round(c.quad.ravel(), 3)): i for i, c in enumerate(cands)}
             t = tiers.setdefault(row["tier"], {"tp": 0, "fp": 0, "fn": 0, "tn": 0})
@@ -182,7 +184,7 @@ def evaluate_rows(rows: List[dict], cfg, model: Optional[dict], mode: str) -> di
                 stage[d.decided_by][0] += 1
                 stage[d.decided_by][1] += int(d.accepted == bool(y))
     finally:
-        cfg.cascade.mode = old
+        cfg.cascade.mode, cfg.cascade.dl.enabled = old, old_dl
 
     def prf(c):
         p = c["tp"] / max(c["tp"] + c["fp"], 1)
@@ -196,15 +198,18 @@ def evaluate_rows(rows: List[dict], cfg, model: Optional[dict], mode: str) -> di
 # ----------------------------------------------------------------------------
 # training
 # ----------------------------------------------------------------------------
-def _train_xy(rows: List[dict], cfg):
-    """Stage-2 training set: candidates that survive the heuristics, labels != -1."""
-    X, y = [], []
-    for row in rows:
-        for f, c, lab in zip(row["feats"], _cands(row), row["y_pos"]):
+def _train_xy(rows: List[dict], cfg, with_index: bool = False):
+    """Stage-2 training set: candidates that survive the heuristics, labels != -1.
+    with_index: also return (row_index, candidate_index) per sample."""
+    X, y, idx = [], [], []
+    for ri, row in enumerate(rows):
+        for ci, (f, c, lab) in enumerate(zip(row["feats"], _cands(row), row["y_pos"])):
             if lab >= 0 and heuristic_stage(f, c, cfg) is None:
                 X.append(f)
                 y.append(int(lab))
-    return np.asarray(X, np.float32), np.asarray(y, np.int64)
+                idx.append((ri, ci))
+    X, y = np.asarray(X, np.float32), np.asarray(y, np.int64)
+    return (X, y, np.asarray(idx, np.int64).reshape(-1, 2)) if with_index else (X, y)
 
 
 def _fit(kind: str, X: np.ndarray, y: np.ndarray, cfg):
@@ -293,6 +298,103 @@ def train(train_root, val_root, out, cfg, workers: int = 1, cache_dir=None, n_tr
     return report
 
 
+# ----------------------------------------------------------------------------
+# stage 3: DL tie-breaker head (A6.1)
+# ----------------------------------------------------------------------------
+def _embed_pairs(rows: List[dict], split_root: Path, pairs: np.ndarray, cfg) -> np.ndarray:
+    """MobileNet embeddings of the (row, candidate) pairs' thumbnails (each scene read once)."""
+    from tqdm import tqdm
+    from . import dl_tiebreak
+    size = int(cfg.cascade.dl.input_size)
+    out = np.zeros((len(pairs), 576), np.float32)
+    by_row: Dict[int, List[int]] = {}
+    for k, (ri, _) in enumerate(pairs):
+        by_row.setdefault(int(ri), []).append(k)
+    for ri, ks in tqdm(sorted(by_row.items()), desc=f"embed {split_root.name}"):
+        img = read_image(split_root / "scenes" / f"{rows[ri]['scene_id']}.jpg")
+        thumbs = [dl_tiebreak.square_thumbnail(img, rows[ri]["quads"][pairs[k][1]], size) for k in ks]
+        out[ks] = dl_tiebreak.embed(thumbs, cfg)
+    return out
+
+
+def train_dl_head(train_root, val_root, cfg, workers: int = 1, cache_dir=None) -> dict:
+    """Train the stage-3 head on the TRAIN candidates that stage 2 finds ambiguous under
+    out-of-fold predictions (stage 2 has seen the train scenes, so its own train predictions are
+    overconfident), then compare heuristic_ml vs full (with stage 3) on val."""
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.model_selection import GroupKFold
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import StandardScaler
+    from .dl_tiebreak import DLHead
+
+    c = cfg.cascade
+    model = classifier.load_model(resolve_path(c.ml.model_path))
+    kind = model.get("model_type", "hgb")
+    tr_rows = build_dataset(train_root, cfg, workers, cache_dir)
+    va_rows = build_dataset(val_root, cfg, workers, cache_dir)
+    X, y, idx = _train_xy(tr_rows, cfg, with_index=True)
+
+    p_oof = np.zeros(len(y))
+    for fit_i, pred_i in GroupKFold(int(c.dl.train.cv_folds)).split(X, y, groups=idx[:, 0]):
+        est = _fit(kind, X[fit_i], y[fit_i], cfg)
+        p_oof[pred_i] = classifier.predict_proba_batch({"model": est}, X[pred_i])
+    amb = (p_oof > c.ml.reject_lo) & (p_oof < c.ml.accept_hi)
+    log.info("train: %d ambiguous stage-2 candidates (%d documents) of %d", int(amb.sum()), int(y[amb].sum()), len(y))
+    if len(np.unique(y[amb])) < 2:
+        raise RuntimeError("ambiguous training set needs both classes")
+    emb = _embed_pairs(tr_rows, Path(train_root), idx[amb], cfg)
+    lr = make_pipeline(StandardScaler(), LogisticRegression(C=float(c.dl.train.C), class_weight="balanced",
+                                                            max_iter=5000, random_state=int(cfg.seed)))
+    head = DLHead(lr.fit(DLHead.inputs(emb, p_oof[amb]), y[amb]),
+                  {"backbone": c.dl.backbone, "input_size": int(c.dl.input_size), "n_train": int(amb.sum()),
+                   "stage2_model_type": kind})
+
+    # val: ambiguous candidates under the saved stage-2 model, embedded once
+    pairs, pm = [], []
+    for ri, row in enumerate(va_rows):
+        cands = _cands(row)
+        surv = [ci for ci, (f, cd) in enumerate(zip(row["feats"], cands)) if heuristic_stage(f, cd, cfg) is None]
+        if not surv:
+            continue
+        p = classifier.predict_proba_batch(model, row["feats"][surv])
+        for ci, pv in zip(surv, p):
+            if c.ml.reject_lo < pv < c.ml.accept_hi:
+                pairs.append((ri, ci))
+                pm.append(pv)
+    pairs = np.asarray(pairs, np.int64).reshape(-1, 2)
+    va_emb = _embed_pairs(va_rows, Path(val_root), pairs, cfg)
+    p_dl = head.predict_from_embeddings(va_emb, np.asarray(pm))
+    lookup = {(int(r), int(ci)): float(v) for (r, ci), v in zip(pairs, p_dl)}
+
+    def dl_for_row(ri):
+        return lambda cand_idx, p_ml: np.array([lookup.get((ri, int(ci)), float(pv)) for ci, pv in zip(cand_idx, p_ml)])
+
+    report = {"n_train_ambiguous": int(amb.sum()), "n_val_ambiguous": int(len(pairs)),
+              "val": {"heuristic_ml": evaluate_rows(va_rows, cfg, model, "heuristic_ml"),
+                      "full": evaluate_rows(va_rows, cfg, model, "full", dl_for_row)}}
+    sweep = {}
+    old_thr = c.dl.accept_thresh
+    for thr in (0.3, 0.4, 0.5, 0.6):  # stage-3 threshold: evaluation only (val is the tuning split)
+        c.dl.accept_thresh = thr
+        m = evaluate_rows(va_rows, cfg, model, "full", dl_for_row)
+        sweep[thr] = {"all": m["rejection"], "T0": m["by_tier"].get("T0", {})}
+        print(f"  dl.accept_thresh {thr:.1f}: " + _fmt("full", m)
+              + f"  | T0 P {sweep[thr]['T0'].get('precision', 0):.3f} R {sweep[thr]['T0'].get('recall', 0):.3f}")
+    c.dl.accept_thresh = old_thr
+    report["dl_thresh_sweep"] = {str(k): v for k, v in sweep.items()}
+    print(f"ambiguous candidates: train {int(amb.sum())}, val {len(pairs)}")
+    print(_fmt("heuristic_ml", report["val"]["heuristic_ml"]))
+    print(_fmt("full (+dl)", report["val"]["full"]))
+    for name in ("heuristic_ml", "full"):
+        t0 = report["val"][name]["by_tier"].get("T0", {})
+        print(f"  {name} T0: P {t0.get('precision', 0):.3f} R {t0.get('recall', 0):.3f}  by stage:",
+              {k: f"n={v['n']} acc={v['acc']:.3f}" for k, v in report["val"][name]["by_stage"].items() if v["n"]})
+    out = head.save(resolve_path(c.dl.head_path))
+    report["head_path"] = str(out)
+    print(f"saved DL head -> {out} ({out.stat().st_size / 1e3:.0f} kB)")
+    return report
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Train the cascade's ML stage (PLAN A4)")
     ap.add_argument("--train", default="data/synth/train")
@@ -303,10 +405,15 @@ if __name__ == "__main__":
     ap.add_argument("--n-train", type=int, default=None, help="use only the first N training scenes")
     ap.add_argument("--report", default="results/train_cascade_report.json")
     ap.add_argument("--config", default=None)
+    ap.add_argument("--dl-head", action="store_true", help="train the stage-3 DL head (needs the stage-2 model)")
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     c = load_config(a.config)
-    rep = train(resolve_path(a.train), resolve_path(a.val), a.out or c.cascade.ml.model_path, c,
-                a.workers, resolve_path(a.cache_dir) if a.cache_dir else None, a.n_train)
+    cache = resolve_path(a.cache_dir) if a.cache_dir else None
+    if a.dl_head:
+        rep = train_dl_head(resolve_path(a.train), resolve_path(a.val), c, a.workers, cache)
+    else:
+        rep = train(resolve_path(a.train), resolve_path(a.val), a.out or c.cascade.ml.model_path, c,
+                    a.workers, cache, a.n_train)
     write_json(resolve_path(a.report), rep)
     print("report ->", resolve_path(a.report))
