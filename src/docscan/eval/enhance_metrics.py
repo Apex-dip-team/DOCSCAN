@@ -1,5 +1,6 @@
 """
-Member B owns this file. STUB.
+Member B owns this file. Quality metrics for rectified / enhanced / binarized documents.
+(fmeasure, psnr and residual_skew_deg are still stubs.)
 
 PUBLIC CONTRACT (B-internal, listed so A knows they exist):
     fmeasure(pred_bin, gt_bin) -> float          # ink (0) is the positive class
@@ -12,6 +13,16 @@ PUBLIC CONTRACT (B-internal, listed so A knows they exist):
 """
 from __future__ import annotations
 
+from typing import Optional, Sequence
+
+import cv2
+import numpy as np
+from skimage.metrics import structural_similarity
+
+from ..geometry import best_cyclic_alignment
+
+SSIM_MAX_SIDE = 512  # compare at this template size: we want alignment, not sensor noise
+
 
 def fmeasure(pred_bin, gt_bin):
     raise NotImplementedError("Member B: implement (PLAN B5)")
@@ -21,20 +32,62 @@ def psnr(pred_bin, gt_bin):
     raise NotImplementedError("Member B: implement (PLAN B5)")
 
 
-def upright_rotation_k(rect_quad, gt_quad):
-    raise NotImplementedError("Member B: implement (PLAN B5)")
+def upright_rotation_k(rect_quad: np.ndarray, gt_quad: np.ndarray) -> int:
+    """How many times np.rot90 must turn the rectified crop to make the page upright.
+
+    rect_quad[i] is warped to output corner i (TL, TR, BR, BL); gt_quad is in the page's own
+    order. If np.roll(rect_quad, s) lines up with gt_quad, the page's top-left sits at output
+    corner (4 - s) % 4, and that many counter-clockwise quarter turns bring it back.
+    """
+    rect_quad = np.asarray(rect_quad, np.float32).reshape(4, 2)
+    aligned, _ = best_cyclic_alignment(rect_quad, gt_quad)
+    s = next(i for i in range(4) if np.array_equal(np.roll(rect_quad, i, axis=0), aligned))
+    return (4 - s) % 4
 
 
-def rectification_ssim(rect_bgr, template_bgr, k=None):
-    raise NotImplementedError("Member B: implement (PLAN B5)")
+def _gray(img: np.ndarray) -> np.ndarray:
+    return img if img.ndim == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
 
 
-def aspect_ratio_err(rect_wh, template_wh, k):
-    raise NotImplementedError("Member B: implement (PLAN B5)")
+def rectification_ssim(rect_bgr: np.ndarray, template_bgr: np.ndarray, k: Optional[int] = None) -> float:
+    """SSIM between the rectified crop and the clean template, at template size (long side at
+    most SSIM_MAX_SIDE). With k (known from GT) only that rotation is scored; without it the
+    best of the 4 rotations is returned, which is a little optimistic."""
+    tpl = _gray(template_bgr)
+    s = min(1.0, SSIM_MAX_SIDE / max(tpl.shape))
+    tw, th = max(1, round(tpl.shape[1] * s)), max(1, round(tpl.shape[0] * s))
+    tpl = cv2.resize(tpl, (tw, th), interpolation=cv2.INTER_AREA)
+    win = min(7, min(th, tw) - (1 - min(th, tw) % 2))  # odd, and no bigger than the image
+    if win < 3:
+        return 0.0
+    rect = _gray(rect_bgr)
+
+    def score(kk: int) -> float:
+        # rot90 returns a view with negative strides, which OpenCV may refuse
+        r = cv2.resize(np.ascontiguousarray(np.rot90(rect, kk)), (tw, th), interpolation=cv2.INTER_AREA)
+        return float(structural_similarity(r, tpl, win_size=win, data_range=255))
+
+    return score(int(k) % 4) if k is not None else max(score(kk) for kk in range(4))
 
 
-def residual_skew_from_gt(H, gt_quad):
-    raise NotImplementedError("Member B: implement (PLAN B5)")
+def aspect_ratio_err(rect_wh: Sequence[float], template_wh: Sequence[float], k: int) -> float:
+    """|log(output aspect / template aspect)| after turning the output by k quarter turns.
+    0 is perfect; 0.05 is about a 5% stretch."""
+    w, h = float(rect_wh[0]), float(rect_wh[1])
+    if int(k) % 2:
+        w, h = h, w
+    return float(abs(np.log((w / h) / (float(template_wh[0]) / float(template_wh[1])))))
+
+
+def residual_skew_from_gt(H: np.ndarray, gt_quad: np.ndarray) -> float:
+    """Exact leftover skew in degrees: push the GT corners through H and measure how far each
+    edge of the result is from horizontal / vertical. Works for any document (it never looks
+    at the content) and is 0 for a perfect quad."""
+    p = cv2.perspectiveTransform(np.asarray(gt_quad, np.float64).reshape(-1, 1, 2), np.asarray(H, np.float64))
+    p = p.reshape(4, 2)
+    d = np.roll(p, -1, axis=0) - p
+    ang = np.degrees(np.arctan2(d[:, 1], d[:, 0]))
+    return float(np.mean(np.abs((ang + 45.0) % 90.0 - 45.0)))
 
 
 def residual_skew_deg(gray):

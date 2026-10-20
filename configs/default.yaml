@@ -163,7 +163,9 @@ overlap:                      # STRETCH: disabled until implemented
 rectify:
   max_side: 1600              # memory bound for any rectified document
   min_side: 64
-  interpolation: cubic
+  interpolation: cubic        # nearest | linear | cubic | lanczos
+  min_quad_area: 100          # px^2; smaller quads are replaced by their minAreaRect box
+  min_corner_angle_deg: 10    # a flatter corner means three corners on a line (unstable homography)
 
 illum:
   method: bgsub               # none | bgsub | homomorphic
