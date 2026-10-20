@@ -155,10 +155,17 @@ synth:
 pipeline:
   max_scene_side: 2000        # inputs larger than this (phone photos) are downscaled first
 
-overlap:                      # STRETCH: disabled until implemented
+overlap:                      # STRETCH: split outlines of touching pages (overlap/resolve.py)
   enabled: false
-  min_quad_fit: 0.85          # detections below this are candidates for repair/splitting
-  min_neighbor_iou: 0.0       # any intersection with another detection triggers analysis
+  min_notch_depth_frac: 0.08  # a notch deeper than this x sqrt(hull area) marks where two pages meet
+  min_notch_gap_ratio: 0.1    # empty area in front of a notch / depth^2 (text slits are thin)
+  min_solidity: 0.5           # outline area / hull area; below this it is an open edge chain, not a blob
+  min_cut_edge_support: 0.3   # a cut along a page edge needs this x the outline's own edge strength in the image
+  min_piece_frac: 0.08        # each piece of a cut keeps at least this share of the blob's area
+  min_split_gain: 0.03        # the pieces must fill their quads this much better than the whole outline
+  max_split_depth: 2          # pieces are split again (three pages in one outline)
+  max_aspect: 10.0            # long / short side of a piece's quad
+  proposal_nms_iou: 0.7       # the same page traced on several edge maps -> one proposal
 
 rectify:
   max_side: 1600              # memory bound for any rectified document
