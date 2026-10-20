@@ -125,12 +125,23 @@ def _fake_dibco(root: Path):
     write_image(root / "H-DIBCO2016" / "gt" / "7.bmp", gt)
     write_image(root / "H-DIBCO2016" / "imgs" / "8.bmp", g)          # no GT: skipped
     write_image(root / "readme_folder" / "x.png", g)                  # no year: ignored
+    write_image(root / "2010" / "H02.jpg", g)                          # 2010: estimated + skeleton GT
+    write_image(root / "2010" / "H02_estGT.tiff", gt)
+    write_image(root / "2010" / "H02_skelGT.tiff", gt)
+    write_image(root / "2013" / "imgs" / "P03.bmp", g)                 # 2009: GT folder, same file name
+    write_image(root / "2013" / "DIBCO2013-GT-Test-images_printed" / "P03.tiff", gt)
+    write_image(root / "2013" / "imgs" / "P03.png", g)                 # duplicate name: first one kept
 
 
-def test_dibco_loader_pairs_names_and_fixes_polarity(tmp_path):
+def test_dibco_loader_pairs_names_and_fixes_polarity(tmp_path, caplog):
     _fake_dibco(tmp_path)
     items = list_dibco(tmp_path)
-    assert [(i.year, i.name) for i in items] == [(2009, "2009/h01"), (2011, "2011/1"), (2016, "2016/7")]
+    assert [(i.year, i.name) for i in items] == [(2009, "2009/h01"), (2010, "2010/h02"), (2011, "2011/1"),
+                                                 (2013, "2013/p03"), (2016, "2016/7")]
+    by_name = {i.name: i for i in items}
+    assert by_name["2010/h02"].gt_path.name == "H02_estGT.tiff"     # not the skeleton
+    assert by_name["2013/p03"].img_path.name == "P03.bmp"
+    assert "both look like" in caplog.text and "no ground truth for 8.bmp" in caplog.text
     assert [i.year for i in list_dibco(tmp_path, years=[2011, 2016])] == [2011, 2016]
     _, gt_ref = text_page(120, 160)
     for it in items:

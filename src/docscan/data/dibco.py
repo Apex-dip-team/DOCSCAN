@@ -9,7 +9,8 @@ PUBLIC CONTRACT (used only by B):
 Expected layout: one folder per year under the root, named so it contains the year
 (e.g. data/raw/dibco/2009/, DIBCO2011/, H-DIBCO2016/). Inside, anything goes: every image is
 paired with its ground truth by name ("12.bmp" + "12_gt.bmp", "H01.tif" + "H01_estGT.tiff",
-or the same name inside a "gt"/"GT" folder). Unpaired files are skipped with a warning.
+or the same name inside a folder whose name has a "GT" part). Skeleton ground truths
+("H01_skelGT") are recognised and not mistaken for images. Unpaired files are skipped with a warning.
 """
 from __future__ import annotations
 
@@ -28,7 +29,7 @@ log = logging.getLogger("docscan.data.dibco")
 
 IMG_EXT = {".bmp", ".png", ".tif", ".tiff", ".jpg", ".jpeg"}
 _GT_TOKEN = re.compile(r"(?:[_\-\s.]?(?:est)?gt)$|^gt[_\-\s.]", re.IGNORECASE)
-_GT_DIR = re.compile(r"^(gt|ground[_\- ]?truth|groundtruth)s?$", re.IGNORECASE)
+_SKEL_TOKEN = re.compile(r"[_\-\s.]?skel(?:eton)?[_\-\s.]?gt$", re.IGNORECASE)   # 2010: H01_skelGT
 
 
 @dataclass(frozen=True)
@@ -50,11 +51,24 @@ def _year_of(name: str) -> Optional[int]:
 
 def _key(path: Path) -> str:
     """Name with any ground-truth marker removed, so an image and its GT get the same key."""
-    return _GT_TOKEN.sub("", path.stem).lower()
+    return _GT_TOKEN.sub("", _SKEL_TOKEN.sub("", path.stem)).lower()
 
 
-def _is_gt(path: Path) -> bool:
-    return bool(_GT_TOKEN.search(path.stem)) or any(_GT_DIR.match(p) for p in path.parent.parts[-1:])
+def _is_gt_dir(name: str) -> bool:
+    """'gt', 'GT', 'ground_truth', 'GTimages', 'DIBCO2009-GT-Test-images_handwritten', ..."""
+    for tok in re.split(r"[^a-z0-9]+", name.lower()):
+        if tok in ("gt", "gts", "groundtruth") or (tok.startswith("gt") and tok[2:].isalpha()):
+            return True
+    return "ground" in name.lower() and "truth" in name.lower()
+
+
+def _kind(path: Path, ydir: Path) -> str:
+    """'skel' (skeleton GT, for the pseudo-F-measure), 'gt' or 'img'."""
+    if _SKEL_TOKEN.search(path.stem):
+        return "skel"
+    if _GT_TOKEN.search(path.stem) or any(_is_gt_dir(d) for d in path.relative_to(ydir).parts[:-1]):
+        return "gt"
+    return "img"
 
 
 def list_dibco(root, years: Optional[Iterable[int]] = None) -> List[DibcoItem]:
@@ -68,18 +82,24 @@ def list_dibco(root, years: Optional[Iterable[int]] = None) -> List[DibcoItem]:
         year = _year_of(ydir.name)
         if year is None or (wanted is not None and year not in wanted):
             continue
-        imgs: Dict[str, Path] = {}
-        gts: Dict[str, Path] = {}
+        found: Dict[str, Dict[str, Path]] = {"img": {}, "gt": {}, "skel": {}}
         for f in sorted(ydir.rglob("*")):
             if f.suffix.lower() not in IMG_EXT or not f.is_file():
                 continue
-            (gts if _is_gt(f) else imgs)[_key(f)] = f
+            kind, key = _kind(f, ydir), _key(f)
+            if key in found[kind]:  # never let one file silently replace another
+                log.warning("DIBCO %s: %s and %s both look like the %s of %r; keeping the first",
+                            year, found[kind][key].name, f.name, kind, key)
+                continue
+            found[kind][key] = f
+        imgs, gts = found["img"], found["gt"]
         for k in sorted(imgs):
             if k in gts:
                 items.append(DibcoItem(name=f"{year}/{k}", year=year, img_path=imgs[k], gt_path=gts[k]))
             else:
                 log.warning("DIBCO %s: no ground truth for %s", year, imgs[k].name)
-    return items
+    # folder names don't sort by year ("2013" < "DIBCO2011"), so sort the result explicitly
+    return sorted(items, key=lambda i: (i.year, i.name))
 
 
 def load_dibco(item: DibcoItem) -> Tuple[np.ndarray, np.ndarray]:
