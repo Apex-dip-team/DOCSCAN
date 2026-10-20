@@ -44,22 +44,25 @@ python -m docscan.data.midv --export-real --out data/midv_real/test
 Datasets go in `data/raw/` (`midv500/`, `dtd/`). Without them the generator still works, using
 made-up desk textures and no ID cards. Nothing under `data/` or `results/` is committed.
 
-## What's where
+## Repo structure
 
-| Folder | What it does |
-|---|---|
-| `src/docscan/detect/` | finds candidate rectangles and decides which ones are real documents |
-| `src/docscan/enhance/` | straightens, fixes lighting, binarizes each document |
-| `src/docscan/overlap/` | untangles documents that overlap |
-| `src/docscan/eval/` | all the metrics and the benchmark |
-| `src/docscan/data/` | dataset loaders and the synthetic scene generator |
-| `configs/default.yaml` | every tunable number lives here |
-| `models/` | the trained classifier |
-
-## Gotchas
-
-- Run things as `python -m docscan.<something>` from the repo root. Running a file from inside
-  `src/docscan/` breaks Python, because our `types.py` hides Python's own `types` module.
-  In PyCharm, pick "Module name" instead of "Script path" in the run configuration.
-- Paths in the config are relative to the repo root, so use `docscan.config.resolve_path()` to open them.
-- Run `pytest -q` before you push.
+```
+DIP_Proj/
+├── configs/
+│   └── default.yaml        every tunable number lives here
+├── models/                 the trained document / not-a-document classifier
+├── data/                   datasets and generated scenes (not committed)
+├── results/                outputs of runs (not committed)
+├── src/docscan/
+│   ├── detect/             finds candidate rectangles, decides which are real documents
+│   ├── overlap/            untangles documents that overlap
+│   ├── enhance/            straightens, fixes lighting, binarizes each document
+│   ├── eval/               metrics and the benchmark
+│   ├── data/               dataset loaders and the synthetic scene generator
+│   ├── pipeline.py         runs everything on one photo
+│   ├── cli.py              the `docscan run` command
+│   └── types.py, geometry.py, config.py, ...   shared helpers
+├── tests/                  pytest tests
+├── requirements-lock.txt   exact package versions we both use
+└── pyproject.toml
+```
