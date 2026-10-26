@@ -19,7 +19,7 @@ from typing import List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
-from ..geometry import order_quad, quad_area, quad_iou
+from ..geometry import is_convex_quad, order_quad, quad_area, quad_iou
 from ..types import Candidate
 
 log = logging.getLogger("docscan.detect.candidates")
@@ -309,6 +309,99 @@ def hough_candidates(edge_map: np.ndarray, cfg) -> List[Candidate]:
         if len(out) >= int(hc.max_quads):
             break
     return out
+
+
+# ----------------------------------------------------------------------------
+# sub-pixel corner refinement (full resolution)
+# ----------------------------------------------------------------------------
+def _fit_line(pts: np.ndarray):
+    """Total-least-squares line through points: (point on line, unit direction)."""
+    c = pts.mean(axis=0)
+    _, _, vt = np.linalg.svd(pts - c, full_matrices=False)
+    return c, vt[0]
+
+
+def refine_quad(gray: np.ndarray, quad: np.ndarray, cfg, scale: float = 1.0) -> np.ndarray:
+    """Move each side of `quad` onto the strongest nearby image edge, then intersect the sides.
+
+    Quads come from a downscaled copy and from thick edge contours, so corners can be several
+    full-res pixels off. For each side, gradient profiles perpendicular to it locate the edge
+    with sub-pixel precision (parabolic peak), using the side's dominant edge polarity so text
+    near the border does not attract it; a robust line fit replaces the side. The original quad
+    is returned whenever the result is implausible (non-convex, corner moved too far, area jump).
+    `scale` is the candidate search's downscale factor (sets the search radius)."""
+    rc = cfg.detect.refine
+    q = np.asarray(quad, np.float64).reshape(4, 2)
+    h, w = gray.shape[:2]
+    r = float(rc.search_px) + 2.0 / max(scale, 1e-3)
+    g = gray.astype(np.float32)
+    e = np.linalg.norm(np.roll(q, -1, axis=0) - q, axis=1)
+    if e.min() < 8:
+        return quad
+    lines, radius, weak_moved = [], [r] * 4, False
+    for i in range(4):
+        a, b = q[i], q[(i + 1) % 4]
+        line, support = _side_edge(g, a, b, r, rc, w, h)
+        if support < rc.weak_side_support and rc.weak_side_search_frac > 0:
+            # the side barely touches an edge (it may cut across the page, e.g. the blank end of
+            # a receipt): look much further along the normal for a strong, consistent edge
+            big = float(rc.weak_side_search_frac) * float(min(e[(i + 1) % 4], e[(i + 3) % 4]))
+            line2, support2 = _side_edge(g, a, b, max(big, r), rc, w, h)
+            if support2 >= rc.strong_side_support:
+                line, radius[i], weak_moved = line2, max(big, r), True
+        lines.append(line)
+    new = []
+    for i in range(4):
+        (c1, u1), (c2, u2) = lines[i - 1], lines[i]  # corner i joins side i-1 and side i
+        den = u1[0] * u2[1] - u1[1] * u2[0]
+        if abs(den) < 1e-6:
+            return quad
+        t = ((c2[0] - c1[0]) * u2[1] - (c2[1] - c1[1]) * u2[0]) / den
+        new.append(c1 + t * u1)
+    new = np.asarray(new, np.float32)
+    moved = np.linalg.norm(new - q, axis=1)
+    allowed = np.array([rc.max_move_frac * max(radius[i - 1], radius[i]) for i in range(4)])  # corner i: sides i-1, i
+    max_area_change = float(rc.max_area_change_weak) if weak_moved else 0.1
+    if not is_convex_quad(new) or np.any(moved > allowed) or \
+            abs(quad_area(new) / max(quad_area(q), 1e-6) - 1) > max_area_change:
+        return quad
+    return new.astype(np.float32)
+
+
+def _side_edge(g: np.ndarray, a: np.ndarray, b: np.ndarray, radius: float, rc, w: int, h: int):
+    """Edge line near the side a->b: gradient profiles perpendicular to it (half-length `radius`),
+    the side's dominant polarity, parabolic sub-pixel peaks, robust line fit.
+    Returns ((point, unit direction), support = fraction of profiles that found an edge)."""
+    d = b - a
+    d = d / max(float(np.linalg.norm(d)), 1e-9)
+    nrm = np.array([-d[1], d[0]])
+    offs = np.arange(-np.ceil(radius), np.ceil(radius) + 1.0)
+    ts = np.linspace(rc.side_margin, 1 - rc.side_margin, int(rc.samples_per_side))
+    base = a[None, :] + ts[:, None] * (b - a)[None, :]                    # (S, 2)
+    pts = base[:, None, :] + offs[None, :, None] * nrm[None, None, :]     # (S, P, 2)
+    prof = cv2.remap(g, pts[..., 0].astype(np.float32), pts[..., 1].astype(np.float32),
+                     cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)  # (S, P)
+    der = np.gradient(prof, axis=1)
+    sign = 1.0 if np.median(der.max(axis=1)) >= np.median(-der.min(axis=1)) else -1.0
+    der = der * sign
+    k = der.argmax(axis=1)
+    rows = np.arange(len(k))
+    good = (der[rows, k] >= rc.min_grad) & (k > 0) & (k < len(offs) - 1)
+    good &= (pts[rows, k, 0] >= 0) & (pts[rows, k, 0] < w) & (pts[rows, k, 1] >= 0) & (pts[rows, k, 1] < h)
+    if good.sum() < rc.min_points:
+        return (a, d), float(good.mean())  # keep the side as it is
+    kk = k[good]
+    y0, y1, y2 = der[good, kk - 1], der[good, kk], der[good, kk + 1]
+    den = y0 - 2 * y1 + y2
+    sub = np.where(np.abs(den) > 1e-9, 0.5 * (y0 - y2) / den, 0.0).clip(-0.5, 0.5)
+    edge = base[good] + (offs[kk] + sub)[:, None] * nrm[None, :]
+    c, u = _fit_line(edge)
+    res = np.abs((edge - c) @ np.array([-u[1], u[0]]))
+    keep = res <= rc.outlier_px
+    if keep.sum() >= rc.min_points:
+        c, u = _fit_line(edge[keep])
+    # support counts only the points that agree with the final line (a scattered side is weak)
+    return (c, u), float(keep.sum()) / len(ts)
 
 
 # ----------------------------------------------------------------------------

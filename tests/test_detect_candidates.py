@@ -122,6 +122,42 @@ def test_candidates_stay_inside_validator_margin(cfg):
         assert np.all(c.quad[:, 1] >= -m * 600) and np.all(c.quad[:, 1] <= (1 + m) * 600)
 
 
+def _page_scene(q_true):
+    import cv2
+    gray = np.full((600, 800), 80, np.uint8)
+    cv2.fillConvexPoly(gray, np.round(q_true * 4).astype(np.int32), 220, cv2.LINE_AA, shift=2)  # sub-pixel AA
+    return cv2.GaussianBlur(gray, (3, 3), 0)
+
+
+def test_refine_snaps_offset_quad_to_edges(cfg):
+    from docscan.detect.candidates import refine_quad
+    q_true = order_quad([[200.3, 150.7], [600.2, 170.4], [585.6, 460.1], [190.8, 440.9]])
+    gray = _page_scene(q_true)
+    noisy = q_true + np.array([[3, -2], [-2.5, 3], [2, 2.5], [-3, -2]], np.float32)
+    ref = refine_quad(gray, noisy, cfg, scale=0.625)
+    before = np.linalg.norm(noisy - q_true, axis=1).mean()
+    after = np.linalg.norm(order_quad(ref) - q_true, axis=1).mean()
+    # cv2's anti-aliased fill has its own half-pixel convention, so allow ~1 px of absolute error
+    assert after < 1.5 and after < before / 2
+
+
+def test_refine_extends_a_side_that_cuts_across_the_page(cfg):
+    """Partial outline (one side 40 px inside the page): the weak side moves out to the real edge."""
+    from docscan.detect.candidates import refine_quad
+    q_true = order_quad([[200, 150], [600, 150], [600, 450], [200, 450]])
+    gray = _page_scene(q_true)
+    partial = order_quad([[200, 150], [600, 150], [600, 410], [200, 410]])
+    ref = order_quad(refine_quad(gray, partial, cfg, scale=0.625))
+    assert np.linalg.norm(ref - q_true, axis=1).max() < 1.5
+
+
+def test_refine_keeps_quad_without_edges(cfg):
+    from docscan.detect.candidates import refine_quad
+    gray = np.full((400, 400), 128, np.uint8)
+    q = order_quad([[100, 100], [300, 100], [300, 300], [100, 300]])
+    assert np.allclose(refine_quad(gray, q, cfg), q)
+
+
 def test_cluster_lines_separates_orientations():
     lines = np.array([[0, 0, 100, 0], [0, 50, 100, 52], [0, 0, 0, 100], [50, 0, 52, 100],
                       [0, 0, 70, 70], [10, 0, 80, 70], [0, 70, 70, 0], [0, 80, 70, 10]], np.float64)

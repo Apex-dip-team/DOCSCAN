@@ -18,10 +18,11 @@ from typing import Callable, List, Optional, Sequence
 import cv2
 import numpy as np
 
-from ..geometry import quad_area, quad_iou
+from ..geometry import order_quad, quad_area, quad_iou
 from ..types import Candidate, Detection
 from . import classifier, dl_tiebreak
 from .features import FEATURE_NAMES, extract_features
+from .candidates import refine_quad
 from .heuristics import heuristic_stage
 
 log = logging.getLogger("docscan.detect.cascade")
@@ -120,4 +121,13 @@ def run_cascade(scene: np.ndarray, cands: Sequence[Candidate], cfg, model="auto"
             def dl_fn(idx, p_ml):
                 thumbs = [dl_tiebreak.square_thumbnail(scene, cands[i].quad, size) for i in idx]
                 return head.predict_proba(thumbs, cfg, p_ml)
-    return decide(cands, feats, cfg, model, dl_fn)
+    dets = decide(cands, feats, cfg, model, dl_fn)
+    if cfg.detect.refine.enabled and any(d.accepted for d in dets):
+        # corners of ACCEPTED pages snap to the full-res edges (they come from a downscaled copy);
+        # split proposals keep B's geometry: their cut side is not an image edge
+        gray = cv2.cvtColor(scene, cv2.COLOR_BGR2GRAY) if scene.ndim == 3 else scene
+        scale = min(1.0, float(cfg.detect.max_side) / max(gray.shape[:2]))
+        for d in dets:
+            if d.accepted and d.source != "overlap_resolved":
+                d.quad = order_quad(refine_quad(gray, d.quad, cfg, scale))
+    return dets

@@ -30,6 +30,19 @@ detect:
   min_side_px: 24             # in downscaled coordinates
   nms_iou: 0.7                # merge duplicate candidates above this quad IoU
   max_candidates: 60          # hard cap (best outlines first), keeps runtime and memory bounded
+  refine:                     # sub-pixel corner refinement of ACCEPTED detections on the full-res image
+    enabled: true
+    samples_per_side: 24      # edge profiles across each side (corners excluded: rounded / occluded)
+    side_margin: 0.1          # skip this fraction of the side at each end
+    search_px: 3.0            # profile half-length = this + 2 / downscale factor (full-res px)
+    min_points: 6             # fewer good edge points -> keep the side as it is
+    outlier_px: 1.5           # robust refit drops points farther than this from the first line
+    min_grad: 8.0             # weakest usable edge (grey levels per px)
+    max_move_frac: 1.5        # reject the refinement if a corner moves more than this x search radius
+    weak_side_support: 0.5    # a side whose edge points agree on fewer than this share of profiles is weak
+    weak_side_search_frac: 0.25  # weak side: search up to this x the adjacent side length (0 = off)
+    strong_side_support: 0.7  # ... and accept the far edge only if it is this consistent
+    max_area_change_weak: 0.5 # area change allowed when a weak side moved (partial outline completed)
   max_outside_frac: 0.08      # drop quads with a corner further outside the scene than this x side
                               # (validate_detections allows 0.10; rebuilt clipped corners can overshoot)
   min_fallback_solidity: 0.85 # minAreaRect fallback only if hull area / rect area >= this
