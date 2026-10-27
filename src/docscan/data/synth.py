@@ -6,7 +6,7 @@ PUBLIC CONTRACT:
     build_split(split, cfg, out_root, n=None) -> Path   # writes the layout in data/annotations.py
     make_pools(cfg, split)                -> ScenePools  # sources of ONE split (no leakage)
 CLI:
-    python -m docscan.data.synth --split train --out data/synth/train [--n 50] [--workers 4]
+    python -m docscan.data.synth --split train --out data/synth/train [--n 50] [--workers 4] [--closeup-prob P]
     python -m docscan.data.synth --contact-sheet data/synth/val --out results/contact_val.jpg
 
 Camera model (O1, adopted): objects are laid out as exact rectangles on the desk plane and the
@@ -22,16 +22,16 @@ import json
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
 
-from ..config import load_config, resolve_path
+from ..config import Config, load_config, resolve_path
 from ..geometry import is_convex_quad, quad_area, quad_bbox, quad_edge_lengths
 from ..io_utils import ensure_dir, get_rng, write_json
 from ..types import CONTRACT_VERSION, TIERS, SceneAnnotation, SceneObject, annotation_to_dict
-from .assets import BackgroundPool, make_distractor_rgba, render_text_page
+from .assets import BackgroundPool, dark_desk, make_distractor_rgba, render_text_page
 from .midv import MidvDoc, index_midv, rectified_template, split_midv
 
 log = logging.getLogger("docscan.data.synth")
@@ -272,10 +272,16 @@ def _long_side_frac(s, kind: str, subtype: str) -> Tuple[float, float]:
     return tuple(s.doc_long_side_frac if kind == "document" else s.distractor_long_side_frac)
 
 
-def _make_object(rng, s, pools: ScenePools, kind: str, subtype: str, canvas_long: int):
-    """Source image for one object. Returns dict(img, alpha, text, source, template_rel_key, size_wh)."""
+def _make_object(rng, s, pools: ScenePools, kind: str, subtype: str, canvas_long: int, closeup=None):
+    """Source image for one object. Returns dict(img, alpha, text, source, template_rel_key, size_wh).
+    `closeup`: the scene's close-up settings (cfg.synth.closeup) or None: documents are larger
+    and notes are full printed pages (small margins, many lines)."""
     tcfg = s.templates
     lo, hi = _long_side_frac(s, kind, subtype)
+    if closeup is not None and kind == "document" and subtype != "id":
+        lo, hi = closeup.doc_long_side_frac
+        if subtype == "note" and rng.random() < float(closeup.dense_page_prob):
+            tcfg = Config({**tcfg.to_dict(), **closeup.dense_page.to_dict()})
     target_long = canvas_long * rng.uniform(lo, hi)
     alpha, text, tpl_key = None, None, None
     if subtype == "id":
@@ -302,23 +308,28 @@ def _make_object(rng, s, pools: ScenePools, kind: str, subtype: str, canvas_long
 
 def generate_scene(rng: np.random.Generator, cfg, pools: ScenePools, tier: str, *,
                    scene_id: str = "scene", seed: int = 0,
-                   template_sink: Optional[Dict[str, np.ndarray]] = None
-                   ) -> Tuple[np.ndarray, SceneAnnotation]:
+                   template_sink: Optional[Dict[str, np.ndarray]] = None,
+                   closeup: bool = False) -> Tuple[np.ndarray, SceneAnnotation]:
     """Generate one cluttered desk scene of the given tier (PLAN A1.5).
 
     Returns (scene BGR uint8 (H,W,3), SceneAnnotation with paths relative to the split root).
     Template images that must be written are put in `template_sink` (rel path -> BGR).
+    closeup: a phone-style shot of a few pages filling much of the frame (cfg.synth.closeup):
+    large pages, often full printed pages, stronger perspective, often a plain dark surface.
     """
     if tier not in TIERS:
         raise ValueError(f"tier must be one of {TIERS}")
     s = cfg.synth
+    cu = s.closeup if closeup else None
     cw, ch = (int(v) for v in s.canvas_wh)
     canvas_long = max(cw, ch)
+    n_docs_range = cu.n_docs if cu is not None else s.n_docs
+    n_dis_range = cu.n_distractors if cu is not None else s.n_distractors
 
     # 1. counts (T1/T2 need a pair, so at least 2 objects)
     while True:
-        n_docs = int(rng.integers(s.n_docs[0], s.n_docs[1] + 1))
-        n_dis = int(rng.integers(s.n_distractors[0], s.n_distractors[1] + 1))
+        n_docs = int(rng.integers(n_docs_range[0], n_docs_range[1] + 1))
+        n_dis = int(rng.integers(n_dis_range[0], n_dis_range[1] + 1))
         if tier == "T0" or n_docs + n_dis >= 2:
             break
     doc_probs = {k: float(v) for k, v in s.doc_subtype_probs.to_dict().items()}
@@ -333,10 +344,10 @@ def generate_scene(rng: np.random.Generator, cfg, pools: ScenePools, tier: str, 
     order.remove(first_doc)
     order = [first_doc] + order
     kinds, subtypes = [kinds[i] for i in order], [subtypes[i] for i in order]
-    objs = [_make_object(rng, s, pools, k, st, canvas_long) for k, st in zip(kinds, subtypes)]
+    objs = [_make_object(rng, s, pools, k, st, canvas_long, cu) for k, st in zip(kinds, subtypes)]
 
     # 2. one camera for the whole scene (O1); desk region that the canvas sees
-    H = _camera(rng, cw, ch, float(s.perspective_jitter_frac))
+    H = _camera(rng, cw, ch, float(cu.perspective_jitter_frac if cu is not None else s.perspective_jitter_frac))
     Hinv = np.linalg.inv(H)
     desk_c = _to_image(Hinv, _canvas_quad(cw, ch))
     desk_box = (float(desk_c[:, 0].min()), float(desk_c[:, 1].min()),
@@ -371,7 +382,10 @@ def generate_scene(rng: np.random.Generator, cfg, pools: ScenePools, tier: str, 
 
     # background seen through the same camera: render a padded desk, then warp it
     pad_x, pad_y = int(np.ceil(desk_box[2] - desk_box[0])), int(np.ceil(desk_box[3] - desk_box[1]))
-    desk_bg = pools.backgrounds.sample(rng, (pad_x, pad_y))
+    if cu is not None and rng.random() < float(cu.dark_desk_prob):
+        desk_bg = dark_desk(rng, (pad_x, pad_y))
+    else:
+        desk_bg = pools.backgrounds.sample(rng, (pad_x, pad_y))
     T = np.array([[1, 0, desk_box[0]], [0, 1, desk_box[1]], [0, 0, 1]], np.float64)
     scene = cv2.warpPerspective(desk_bg, H @ T, (cw, ch), flags=cv2.INTER_LINEAR,
                                 borderMode=cv2.BORDER_REFLECT).astype(np.float32)
@@ -438,7 +452,13 @@ def config_hash(cfg) -> str:
     return hashlib.sha1(json.dumps(cfg.synth.to_dict(), sort_keys=True).encode("utf-8")).hexdigest()
 
 
-def _build_one(seed: int, cfg, pools: ScenePools, root: Path) -> str:
+def is_closeup(seed: int, prob: float) -> bool:
+    """Whether scene `seed` is a close-up. Drawn from its own stream, so scenes that are not
+    close-ups are exactly what they were before close-ups existed."""
+    return prob > 0 and float(np.random.default_rng([int(seed), 0xC105E]).random()) < prob
+
+
+def _build_one(seed: int, cfg, pools: ScenePools, root: Path, closeup_prob: float = 0.0) -> str:
     s = cfg.synth
     rng = get_rng(seed)
     tp = s.tier_probs.to_dict()
@@ -446,7 +466,8 @@ def _build_one(seed: int, cfg, pools: ScenePools, root: Path) -> str:
     tier = TIERS[int(rng.choice(len(TIERS), p=p / p.sum()))]
     sink: Dict[str, np.ndarray] = {}
     sid = scene_id_for(seed)
-    scene, ann = generate_scene(rng, cfg, pools, tier, scene_id=sid, seed=seed, template_sink=sink)
+    scene, ann = generate_scene(rng, cfg, pools, tier, scene_id=sid, seed=seed, template_sink=sink,
+                                closeup=is_closeup(seed, closeup_prob))
     quality = int(rng.integers(s.jpeg_quality[0], s.jpeg_quality[1] + 1))
     for rel, img in sink.items():
         if not (root / rel).exists():  # shared MIDV templates are written once
@@ -462,21 +483,24 @@ def _build_one(seed: int, cfg, pools: ScenePools, root: Path) -> str:
 _WORKER: Dict[str, object] = {}
 
 
-def _init_worker(cfg, split: str, raw_root, root: str) -> None:
+def _init_worker(cfg, split: str, raw_root, root: str, closeup_prob: float = 0.0) -> None:
     logging.basicConfig(level=logging.WARNING)
-    _WORKER.update(cfg=cfg, pools=make_pools(cfg, split, raw_root), root=Path(root))
+    _WORKER.update(cfg=cfg, pools=make_pools(cfg, split, raw_root), root=Path(root), closeup_prob=closeup_prob)
 
 
 def _worker_build(seed: int) -> str:
-    return _build_one(seed, _WORKER["cfg"], _WORKER["pools"], _WORKER["root"])
+    return _build_one(seed, _WORKER["cfg"], _WORKER["pools"], _WORKER["root"], _WORKER["closeup_prob"])
 
 
 def build_split(split: str, cfg, out_root, n: Optional[int] = None, *, workers: int = 1,
-                raw_root=None, progress: bool = True) -> Path:
-    """Generate `n` scenes of `split` into `out_root` (resumable: finished scenes are skipped)."""
+                raw_root=None, progress: bool = True, closeup_prob: Optional[float] = None) -> Path:
+    """Generate `n` scenes of `split` into `out_root` (resumable: finished scenes are skipped).
+    closeup_prob: share of close-up scenes (default cfg.synth.closeup.prob[split])."""
     s = cfg.synth
     n = int(n if n is not None else getattr(s.sizes, split))
     offset = int(getattr(s.seed_offsets, split))
+    if closeup_prob is None:
+        closeup_prob = float(getattr(s.closeup.prob, split))
     root = ensure_dir(out_root)
     for sub in ("scenes", "annotations", "templates/midv"):
         ensure_dir(root / sub)
@@ -494,18 +518,18 @@ def build_split(split: str, cfg, out_root, n: Optional[int] = None, *, workers: 
     if workers > 1 and len(todo) > 1:
         from concurrent.futures import ProcessPoolExecutor
         with ProcessPoolExecutor(workers, initializer=_init_worker,
-                                 initargs=(cfg, split, raw_root, str(root))) as ex:
+                                 initargs=(cfg, split, raw_root, str(root), closeup_prob)) as ex:
             for _ in ex.map(_worker_build, todo, chunksize=4):
                 bar.update(1)
     else:
         for seed in todo:
-            _build_one(seed, cfg, pools, root)
+            _build_one(seed, cfg, pools, root, closeup_prob)
             bar.update(1)
     bar.close()
 
     write_json(root / "manifest.json", {
         "version": DATASET_VERSION, "split": split, "n_scenes": n, "seed_offset": offset,
-        "config_hash": config_hash(cfg), "contract_version": CONTRACT_VERSION,
+        "config_hash": config_hash(cfg), "contract_version": CONTRACT_VERSION, "closeup_prob": closeup_prob,
         "midv_doc_ids": [d.doc_id for d in pools.midv_docs],
         "background_ids": list(pools.backgrounds.ids),
     })
@@ -555,6 +579,8 @@ if __name__ == "__main__":
     ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--raw-root", default=None, help="default <paths.data_root>/raw")
     ap.add_argument("--config", default=None)
+    ap.add_argument("--closeup-prob", type=float, default=None,
+                    help="share of close-up scenes (default synth.closeup.prob for the split)")
     ap.add_argument("--contact-sheet", default=None, metavar="SPLIT_ROOT",
                     help="write a contact sheet of SPLIT_ROOT to --out instead of generating")
     a = ap.parse_args()
@@ -566,4 +592,5 @@ if __name__ == "__main__":
             ap.error("--split is required")
         c = load_config(a.config)
         out = a.out or (resolve_path(c.paths.data_root) / "synth" / a.split)
-        print("wrote", build_split(a.split, c, out, a.n, workers=a.workers, raw_root=a.raw_root))
+        print("wrote", build_split(a.split, c, out, a.n, workers=a.workers, raw_root=a.raw_root,
+                                   closeup_prob=a.closeup_prob))

@@ -122,6 +122,13 @@ def procedural_desk(rng: np.random.Generator, size_wh: Tuple[int, int]) -> np.nd
     return img
 
 
+def dark_desk(rng: np.random.Generator, size_wh: Tuple[int, int]) -> np.ndarray:
+    """Plain dark surface (black or dark grey cloth, a dark table, a product shot on black)."""
+    w, h = size_wh
+    c = np.full(3, rng.uniform(5, 70), np.float32) * rng.uniform(0.85, 1.15, 3).astype(np.float32)
+    return _colorize(_fractal(rng, h, w, cells=(0.8, 0.3)), c * 0.85, c * 1.15)
+
+
 def _paper_grain(rng: np.random.Generator, img: np.ndarray, sigma: float) -> np.ndarray:
     """Fine noise plus slow brightness variation, like real paper under a camera."""
     h, w = img.shape[:2]
@@ -153,7 +160,8 @@ def _render_note(rng, draw: ImageDraw.ImageDraw, w: int, h: int, ink, tcfg) -> L
     size = int(round(h * rng.uniform(*tcfg.note_font_frac)))
     font = _font(f"{family}.ttf", size)
     bold = _font(f"{family}-Bold.ttf", int(size * 1.25))
-    margin_x, margin_y = int(w * rng.uniform(0.07, 0.11)), int(h * rng.uniform(0.06, 0.10))
+    mx, my = tcfg.get("note_margin_frac", [[0.07, 0.11], [0.06, 0.10]])
+    margin_x, margin_y = int(w * rng.uniform(*mx)), int(h * rng.uniform(*my))
     usable_w = w - 2 * margin_x
     line_h = int(size * rng.uniform(1.35, 1.7))
     n_lines = int(rng.integers(tcfg.note_lines[0], tcfg.note_lines[1] + 1))

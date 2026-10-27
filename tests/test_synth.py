@@ -96,3 +96,22 @@ def test_build_split_layout_resumable(cfg, tmp_path):
     before = {p: p.stat().st_mtime_ns for p in paths}
     build_split("val", cfg, root, n=3, raw_root=raw, progress=False)  # resumable: nothing rewritten
     assert {p: p.stat().st_mtime_ns for p in paths} == before
+
+
+def test_closeup_scenes_have_large_pages_and_leave_normal_scenes_alone(cfg, pools):
+    from docscan.data.synth import is_closeup
+    from docscan.geometry import quad_area
+    # the close-up draw has its own stream: the same seed gives the same scene with or without it
+    a, ann_a, _ = _gen(cfg, pools, 7, "T0")
+    b, ann_b = generate_scene(get_rng(7), cfg, pools, "T0", scene_id="s7", seed=7, closeup=False)
+    assert np.array_equal(a, b)
+    assert is_closeup(7, 0.0) is False and is_closeup(7, 1.0) is True
+    assert is_closeup(123, 0.3) == is_closeup(123, 0.3)
+    w, h = cfg.synth.canvas_wh
+    big = []
+    for seed in range(6):
+        _, ann = generate_scene(get_rng(seed), cfg, pools, "T1", scene_id=f"c{seed}", seed=seed, closeup=True)
+        docs = [o for o in ann.objects if o.kind == "document"]
+        assert 1 <= len(docs) <= cfg.synth.closeup.n_docs[1]
+        big.append(max(quad_area(o.quad) for o in docs) / (w * h))
+    assert np.median(big) > 0.12          # normal scenes: documents are at most ~0.15 of the frame
