@@ -33,6 +33,9 @@ python -m docscan.cli run --input data/fixtures/scenes --out results/demo
 ## Using it
 
 ```bash
+# try it in the browser: drop a photo, see each step, mark corners by hand if needed
+python -m docscan.demo
+
 # scan your own photo (or a whole folder of them)
 python -m docscan.cli run --input my_photo.jpg --out results/mine
 
@@ -68,6 +71,7 @@ DIP_Proj/
 │   ├── data/               dataset loaders and the synthetic scene generator
 │   ├── pipeline.py         runs everything on one photo
 │   ├── cli.py              the `docscan run` command
+│   ├── demo.py             the browser demo (`python -m docscan.demo`)
 │   └── types.py, geometry.py, config.py, ...   shared helpers
 ├── tests/                  pytest tests
 ├── requirements-lock.txt   exact package versions we both use

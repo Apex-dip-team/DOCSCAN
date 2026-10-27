@@ -1,0 +1,379 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>docscan demo</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --text: #1d2330; --muted: #5d6677; --line: #dfe3ea;
+    --accent: #2563eb; --accent-soft: #e8efff; --ok: #16a34a; --bad: #dc2626; --mark: #2563eb;
+    --shadow: 0 1px 2px rgba(16, 24, 40, .06), 0 1px 3px rgba(16, 24, 40, .08);
+    --view: #eceef2;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #12151b; --panel: #1b1f27; --text: #e7eaf0; --muted: #9aa3b2; --line: #2c323d;
+      --accent: #6c9cff; --accent-soft: #1f2a44; --ok: #34d36b; --bad: #ff6b6b; --mark: #6c9cff;
+      --shadow: none; --view: #10131a;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header { padding: 22px 16px 6px; max-width: 1180px; margin: 0 auto; }
+  h1 { margin: 0; font-size: 22px; letter-spacing: -.01em; }
+  header p { margin: 4px 0 0; color: var(--muted); }
+  main { max-width: 1180px; margin: 0 auto; padding: 12px 16px 48px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+           box-shadow: var(--shadow); }
+  #drop { display: flex; flex-direction: column; align-items: center; justify-content: center;
+          gap: 6px; padding: 34px 16px; border: 2px dashed var(--line); border-radius: 12px;
+          background: var(--panel); text-align: center; cursor: pointer; transition: .15s; }
+  #drop:hover, #drop.over { border-color: var(--accent); background: var(--accent-soft); }
+  #drop strong { font-size: 16px; }
+  #drop span { color: var(--muted); font-size: 14px; }
+  #drop.compact { flex-direction: row; padding: 12px 16px; gap: 10px; }
+  .options { display: flex; flex-wrap: wrap; gap: 8px 22px; margin: 12px 2px 0; color: var(--muted);
+             font-size: 14px; }
+  .options label { display: inline-flex; align-items: center; gap: 7px; cursor: pointer; }
+  .options input { accent-color: var(--accent); width: 16px; height: 16px; }
+  button { font: inherit; border: 1px solid var(--line); background: var(--panel); color: var(--text);
+           padding: 7px 13px; border-radius: 8px; cursor: pointer; }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button:disabled { opacity: .45; cursor: default; }
+  #status { margin: 14px 2px 0; min-height: 22px; color: var(--muted); }
+  #status.error { color: var(--bad); }
+  .spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid var(--line);
+             border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite;
+             vertical-align: -2px; margin-right: 8px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  #result { display: none; margin-top: 8px; }
+  .scene { padding: 14px; }
+  .scene-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+                gap: 10px; margin-bottom: 10px; }
+  .summary { font-weight: 600; }
+  .summary small { font-weight: 400; color: var(--muted); }
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; color: var(--muted); font-size: 13px; }
+  .legend i { display: inline-block; width: 18px; height: 0; border-top: 3px solid; vertical-align: middle;
+              margin-right: 6px; }
+  .canvas-wrap { position: relative; background: var(--view); border-radius: 8px; overflow: hidden; }
+  canvas { display: block; width: 100%; height: auto; max-height: 72vh; object-fit: contain; }
+  canvas.marking { cursor: crosshair; }
+  .markbar { display: none; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px;
+             padding: 10px 12px; border-radius: 8px; background: var(--accent-soft); }
+  .markbar .hint { flex: 1 1 260px; }
+  .tip { margin-top: 10px; color: var(--muted); font-size: 14px; }
+  .tip button { margin-left: 6px; }
+  #docs { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px;
+          margin-top: 14px; }
+  .doc { padding: 12px; display: flex; flex-direction: column; gap: 10px; transition: .15s; }
+  .doc.hot { border-color: var(--accent); }
+  .doc-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+  .doc-head b { font-size: 15px; }
+  .doc-head span { color: var(--muted); font-size: 13px; }
+  .tabs { display: flex; gap: 4px; flex-wrap: wrap; }
+  .tabs button { padding: 5px 10px; font-size: 13px; }
+  .tabs button.on { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+  .view { background: var(--view); border-radius: 8px; display: flex; align-items: center;
+          justify-content: center; height: 420px; overflow: hidden; }
+  .view img { max-width: 100%; max-height: 100%; object-fit: contain; image-rendering: auto; cursor: zoom-in; }
+  .doc-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  select { font: inherit; font-size: 13px; padding: 5px 8px; border-radius: 8px; border: 1px solid var(--line);
+           background: var(--panel); color: var(--text); }
+  .explain { color: var(--muted); font-size: 13px; min-height: 2.6em; }
+  #zoom { position: fixed; inset: 0; background: rgba(0, 0, 0, .85); display: none; align-items: center;
+          justify-content: center; padding: 16px; z-index: 10; cursor: zoom-out; }
+  #zoom img { max-width: 100%; max-height: 100%; background: #fff; }
+  footer { color: var(--muted); font-size: 13px; margin-top: 26px; }
+  @media (max-width: 520px) { #docs { grid-template-columns: 1fr; } .view { height: 340px; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>docscan demo</h1>
+  <p>Drop a photo of documents. It finds each page, straightens it, evens out the lighting and turns it into a black-and-white scan.</p>
+</header>
+<main>
+  <div id="drop" tabindex="0" role="button" aria-label="Choose a photo">
+    <strong>Drop a photo here, click to choose one, or paste it</strong>
+    <span>JPEG, PNG, BMP or TIFF. Works best with pages lying flat on a plain, darker surface, all four corners visible.</span>
+  </div>
+  <input id="file" type="file" accept="image/*" hidden>
+  <div class="options">
+    <label><input type="checkbox" id="showRejected"> Show rejected outlines</label>
+    <label><input type="checkbox" id="overlap"> Split pages that touch or overlap (experimental)</label>
+  </div>
+  <div id="status" aria-live="polite"></div>
+
+  <section id="result">
+    <div class="panel scene">
+      <div class="scene-head">
+        <div class="summary" id="summary"></div>
+        <div class="legend" id="legend"></div>
+      </div>
+      <div class="canvas-wrap"><canvas id="canvas"></canvas></div>
+      <div class="markbar" id="markbar">
+        <div class="hint" id="markhint"></div>
+        <button id="undo">Undo</button>
+        <button id="cancelMark">Cancel</button>
+        <button class="primary" id="runMark" disabled>Scan marked pages</button>
+      </div>
+      <div class="tip" id="tip"></div>
+    </div>
+    <div id="docs"></div>
+  </section>
+  <footer>Runs on this computer only. Photos are processed in a temporary folder and deleted right after.</footer>
+</main>
+<div id="zoom"><img alt=""></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const canvas = $("canvas"), ctx = canvas.getContext("2d");
+const VIEWS = [["rectified", "Straightened"], ["gray", "Lighting fixed"], ["bin", "Black & white"]];
+const EXPLAIN = {
+  rectified: "The page cut out of the photo and warped to a flat rectangle.",
+  gray: "Shadows and uneven light removed by dividing out an estimate of the paper's brightness.",
+  bin: {
+    tuned: "Our method: Sauvola at three window sizes scaled to the text height, majority vote, specks removed.",
+    otsu: "Otsu: one global threshold for the whole page.",
+    sauvola: "Sauvola: a threshold from the local mean and contrast around each pixel.",
+    niblack: "Niblack: local mean minus k times local spread; noisy on blank paper.",
+  },
+};
+const STAGE = { heuristic: "quick-check", ml: "classifier", dl: "neural-net" };
+let file = null, result = null, previewImg = null, hotDet = null;
+let marking = false, pages = [], points = [];
+
+function setStatus(msg, kind) {
+  const s = $("status");
+  s.className = kind === "error" ? "error" : "";
+  s.innerHTML = kind === "busy" ? `<span class="spinner"></span>${msg}` : msg;
+}
+
+function pick(f) {
+  if (!f) return;
+  if (f.type && !f.type.startsWith("image/")) { setStatus("That file is not an image.", "error"); return; }
+  file = f;
+  scan();
+}
+
+async function scan(quads) {
+  if (!file) return;
+  setStatus(quads ? "Processing the pages you marked…" : "Looking for documents…", "busy");
+  document.body.style.cursor = "progress";
+  const q = new URLSearchParams({ overlap: $("overlap").checked ? "1" : "0" });
+  if (quads) q.set("quads", JSON.stringify(quads));
+  try {
+    const r = await fetch("/api/scan?" + q, { method: "POST", body: file });
+    const data = await r.json().catch(() => ({ ok: false, error: `server error (${r.status})` }));
+    if (!data.ok) throw new Error(data.error || "scan failed");
+    result = data;
+    stopMarking();
+    previewImg = await loadImage(data.preview);
+    render();
+    setStatus("");
+  } catch (e) {
+    setStatus(e.message, "error");
+  } finally {
+    document.body.style.cursor = "";
+  }
+}
+
+function loadImage(src) {
+  return new Promise((ok, bad) => { const i = new Image(); i.onload = () => ok(i); i.onerror = bad; i.src = src; });
+}
+
+function docLabel(i) { return `Page ${i + 1}`; }
+
+function render() {
+  $("result").style.display = "block";
+  $("drop").classList.add("compact");
+  $("drop").innerHTML = `<strong>Try another photo</strong><span>drop, click or paste</span>`;
+  const r = result, n = r.docs.length;
+  const what = r.mode === "manual" ? `${n} page${n === 1 ? "" : "s"} marked by hand`
+                                   : `${n} document${n === 1 ? "" : "s"} found`;
+  const extra = r.mode === "manual" ? "" : ` · ${r.n_candidates} outlines considered`;
+  $("summary").innerHTML = `${what} <small>${extra} · ${r.time_s.toFixed(2)} s · photo ${r.photo.w}×${r.photo.h}</small>`;
+  const legend = [r.mode === "manual" ? ["var(--mark)", "marked by you"] : ["var(--ok)", "accepted as a document"]];
+  if ($("showRejected").checked && r.mode !== "manual") legend.push(["var(--bad)", "rejected"]);
+  $("legend").innerHTML = legend.map(([c, t]) => `<span><i style="border-color:${c}"></i>${t}</span>`).join("");
+  $("tip").innerHTML = n
+    ? `Outline wrong or a page missing? <button id="markBtn">Mark the corners yourself</button>`
+    : `No document was accepted. Detection was trained on synthetic desk scenes, so real photos can fail.
+       <button id="markBtn" class="primary">Mark the corners yourself</button>`;
+  $("markBtn").onclick = startMarking;
+  renderDocs();
+  draw();
+}
+
+function cssVar(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
+
+function quadPath(q, s) {
+  ctx.beginPath();
+  q.forEach(([x, y], i) => (i ? ctx.lineTo(x * s, y * s) : ctx.moveTo(x * s, y * s)));
+  ctx.closePath();
+}
+
+function draw() {
+  if (!previewImg) return;
+  canvas.width = previewImg.width; canvas.height = previewImg.height;
+  ctx.drawImage(previewImg, 0, 0);
+  const side = Math.max(canvas.width, canvas.height);   // portrait photos are drawn smaller
+  const s = result.preview_scale, lw = Math.max(2, side / 450);
+  const font = Math.max(14, Math.round(side / 45));
+  if (marking) { ctx.fillStyle = "rgba(0,0,0,.12)"; ctx.fillRect(0, 0, canvas.width, canvas.height); }
+  if (!marking && $("showRejected").checked && result.mode !== "manual") {
+    ctx.strokeStyle = cssVar("--bad"); ctx.lineWidth = Math.max(1, lw / 2.5); ctx.globalAlpha = .75;
+    result.detections.filter((d) => !d.accepted).forEach((d) => { quadPath(d.quad, s); ctx.stroke(); });
+    ctx.globalAlpha = 1;
+  }
+  if (!marking) {
+    const col = cssVar(result.mode === "manual" ? "--mark" : "--ok");
+    result.docs.forEach((d, i) => {
+      const hot = d.det_id === hotDet;
+      quadPath(d.quad, s);
+      ctx.fillStyle = col; ctx.globalAlpha = hot ? .22 : .08; ctx.fill(); ctx.globalAlpha = 1;
+      ctx.strokeStyle = col; ctx.lineWidth = hot ? lw * 1.8 : lw; ctx.stroke();
+      const [cx, cy] = d.quad.reduce(([a, b], [x, y]) => [a + x / 4, b + y / 4], [0, 0]);
+      badge(String(i + 1), cx * s, cy * s, font, col);
+    });
+  }
+  // marking mode: finished pages and the one in progress
+  const mark = cssVar("--mark");
+  pages.forEach((q, i) => {
+    quadPath(q, s); ctx.fillStyle = mark; ctx.globalAlpha = .18; ctx.fill(); ctx.globalAlpha = 1;
+    ctx.strokeStyle = mark; ctx.lineWidth = lw; ctx.stroke();
+    const [cx, cy] = q.reduce(([a, b], [x, y]) => [a + x / 4, b + y / 4], [0, 0]);
+    badge(String(i + 1), cx * s, cy * s, font, mark);
+  });
+  if (points.length) {
+    ctx.strokeStyle = mark; ctx.lineWidth = lw; ctx.setLineDash([lw * 3, lw * 2]);
+    ctx.beginPath(); points.forEach(([x, y], i) => (i ? ctx.lineTo(x * s, y * s) : ctx.moveTo(x * s, y * s)));
+    ctx.stroke(); ctx.setLineDash([]);
+  }
+  points.forEach(([x, y]) => {
+    ctx.beginPath(); ctx.arc(x * s, y * s, lw * 2.6, 0, 7);
+    ctx.fillStyle = "#fff"; ctx.fill(); ctx.strokeStyle = mark; ctx.lineWidth = lw; ctx.stroke();
+  });
+}
+
+function badge(text, x, y, font, color) {
+  ctx.font = `600 ${font}px system-ui, sans-serif`;
+  const r = font * .85;
+  ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fillStyle = color; ctx.fill();
+  ctx.fillStyle = "#fff"; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText(text, x, y + 1);
+}
+
+function renderDocs() {
+  const box = $("docs");
+  box.innerHTML = "";
+  const methods = result.binarize_methods, primary = result.primary_method;
+  result.docs.forEach((d, i) => {
+    const card = document.createElement("article");
+    card.className = "panel doc";
+    const score = result.mode === "manual" ? "marked by hand" : `${STAGE[d.decided_by] || d.decided_by} score ${d.score.toFixed(2)}`;
+    card.innerHTML = `
+      <div class="doc-head"><b>${docLabel(i)}</b><span>${d.size[0]}×${d.size[1]} px · ${score}</span></div>
+      <div class="tabs">${VIEWS.map(([k, t]) => `<button data-v="${k}">${t}</button>`).join("")}</div>
+      <div class="view"><img alt="${docLabel(i)}"></div>
+      <div class="explain"></div>
+      <div class="doc-foot">
+        <select aria-label="Black-and-white method">${methods.map((m) =>
+          `<option value="${m}" ${m === primary ? "selected" : ""}>${m === "tuned" ? "tuned (ours)" : m}</option>`).join("")}</select>
+        <button class="dl">Download</button>
+      </div>`;
+    const img = card.querySelector("img"), sel = card.querySelector("select");
+    let view = "bin";
+    const show = () => {
+      const key = view === "bin" ? `bin_${sel.value}` : view;
+      img.src = d.images[key];
+      card.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("on", b.dataset.v === view));
+      sel.style.visibility = view === "bin" ? "visible" : "hidden";
+      card.querySelector(".explain").textContent = view === "bin" ? EXPLAIN.bin[sel.value] || "" : EXPLAIN[view];
+    };
+    card.querySelectorAll(".tabs button").forEach((b) => (b.onclick = () => { view = b.dataset.v; show(); }));
+    sel.onchange = show;
+    card.querySelector(".dl").onclick = () => {
+      const key = view === "bin" ? `bin_${sel.value}` : view;
+      const a = document.createElement("a");
+      a.href = d.images[key];
+      a.download = `page${i + 1}_${key}.${d.images[key].startsWith("data:image/png") ? "png" : "jpg"}`;
+      a.click();
+    };
+    img.onclick = () => { $("zoom").querySelector("img").src = img.src; $("zoom").style.display = "flex"; };
+    card.onmouseenter = () => { hotDet = d.det_id; card.classList.add("hot"); draw(); };
+    card.onmouseleave = () => { hotDet = null; card.classList.remove("hot"); draw(); };
+    show();
+    box.appendChild(card);
+  });
+}
+
+function startMarking() {
+  marking = true; pages = []; points = [];
+  canvas.classList.add("marking");
+  $("markbar").style.display = "flex"; $("tip").style.display = "none";
+  $("legend").innerHTML = `<span><i style="border-color:var(--mark)"></i>marked by you</span>`;
+  updateMarkbar(); draw();
+  canvas.scrollIntoView({ behavior: "smooth", block: "center" });
+}
+
+function stopMarking() {
+  marking = false; pages = []; points = [];
+  canvas.classList.remove("marking");
+  $("markbar").style.display = "none"; $("tip").style.display = "block";
+}
+
+function updateMarkbar() {
+  const left = 4 - points.length;
+  $("markhint").textContent = points.length
+    ? `Page ${pages.length + 1}: click ${left} more corner${left === 1 ? "" : "s"}.`
+    : pages.length
+      ? `${pages.length} page${pages.length === 1 ? "" : "s"} marked. Click 4 corners of another page, or scan.`
+      : "Click the 4 corners of a page, in any order. Estimate a hidden corner where its edges would meet.";
+  $("runMark").disabled = !pages.length || points.length > 0;
+  $("undo").disabled = !pages.length && !points.length;
+}
+
+canvas.addEventListener("click", (e) => {
+  if (!marking) return;
+  const r = canvas.getBoundingClientRect();
+  // the canvas keeps its aspect ratio inside the box (object-fit: contain): undo the letterbox
+  const k = Math.min(r.width / canvas.width, r.height / canvas.height);
+  const ox = (r.width - canvas.width * k) / 2, oy = (r.height - canvas.height * k) / 2;
+  const px = (e.clientX - r.left - ox) / k, py = (e.clientY - r.top - oy) / k;
+  if (px < 0 || py < 0 || px > canvas.width || py > canvas.height) return;
+  const s = result.preview_scale;
+  points.push([px / s, py / s]);
+  if (points.length === 4) { pages.push(points); points = []; }
+  updateMarkbar(); draw();
+});
+
+$("undo").onclick = () => { if (points.length) points.pop(); else if (pages.length) points = pages.pop().slice(0, 3); updateMarkbar(); draw(); };
+$("cancelMark").onclick = () => { stopMarking(); render(); };
+$("runMark").onclick = () => scan(pages);
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") { if ($("zoom").style.display === "flex") $("zoom").style.display = "none"; else if (marking) $("cancelMark").click(); }
+  if (marking && (e.key === "Backspace" || (e.key === "z" && (e.ctrlKey || e.metaKey)))) { e.preventDefault(); $("undo").click(); }
+});
+$("zoom").onclick = () => ($("zoom").style.display = "none");
+
+const drop = $("drop");
+drop.onclick = () => $("file").click();
+drop.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); $("file").click(); } };
+$("file").onchange = (e) => { pick(e.target.files[0]); e.target.value = ""; };
+["dragenter", "dragover"].forEach((t) => document.addEventListener(t, (e) => { e.preventDefault(); drop.classList.add("over"); }));
+["dragleave", "drop"].forEach((t) => document.addEventListener(t, (e) => { e.preventDefault(); if (t === "drop" || !e.relatedTarget) drop.classList.remove("over"); }));
+document.addEventListener("drop", (e) => pick(e.dataTransfer.files[0]));
+document.addEventListener("paste", (e) => {
+  const item = [...e.clipboardData.items].find((i) => i.type.startsWith("image/"));
+  if (item) pick(item.getAsFile());
+});
+$("showRejected").onchange = () => result && render();
+$("overlap").onchange = () => { if (file && result && result.mode === "auto") scan(); };
+window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => result && draw());
+</script>
+</body>
+</html>
