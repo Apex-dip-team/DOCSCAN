@@ -90,8 +90,10 @@ def prepare(item: DibcoItem, illum: str, cfg, degrade: bool, seed: int) -> Tuple
 
 def _init_worker() -> None:
     """One job per process: cap OpenCV's and numpy's own threads, or N workers x M threads
-    oversubscribe the CPU. (Setting OMP_NUM_THREADS here would be too late: the BLAS thread
-    pool already exists once numpy is imported; threadpoolctl changes it at runtime.)"""
+    oversubscribe the CPU. threadpoolctl caps the pools already loaded (numpy's BLAS);
+    OMP_NUM_THREADS caps the ones loaded later, like scikit-learn's when the cascade model is
+    first read (without it each worker ran the classifier on every core: 10x slower)."""
+    os.environ["OMP_NUM_THREADS"] = "1"
     import cv2
     from threadpoolctl import threadpool_limits
     cv2.setNumThreads(1)
