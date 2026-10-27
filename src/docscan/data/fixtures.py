@@ -86,7 +86,7 @@ def make_scene(seed: int, scene_id: str, root: Path) -> SceneAnnotation:
              ("distractor", "blank_paper", (200, 150)), ("distractor", "folder", (170, 120))]
     objects: List[SceneObject] = []
     placed: List[np.ndarray] = []
-    templates_dir = ensure_dir(root / "templates")
+    ensure_dir(root / "templates")
 
     for k, (kind, sub, (w, h)) in enumerate(specs):
         for _ in range(2000):  # rejection sampling: no overlaps in tier T0

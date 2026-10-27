@@ -1,6 +1,4 @@
 """Member A: stage-3 DL tie-breaker (PLAN A4 / A6.1)."""
-from pathlib import Path
-
 import numpy as np
 import pytest
 from docscan.config import load_config, resolve_path
@@ -8,7 +6,7 @@ from docscan.data.assets import render_text_page
 from docscan.detect import dl_tiebreak
 from docscan.detect.cascade import decide
 from docscan.detect.dl_tiebreak import DLHead, get_head, square_thumbnail
-from docscan.detect.features import FEATURE_NAMES, extract_features
+from docscan.detect.features import extract_features
 from docscan.io_utils import get_rng
 
 from test_detect_cascade import _model

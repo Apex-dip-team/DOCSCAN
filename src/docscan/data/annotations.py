@@ -19,8 +19,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import List
 
-import numpy as np
-
 from ..geometry import order_quad
 from ..io_utils import read_json
 from ..types import Detection, SceneAnnotation, annotation_from_dict
