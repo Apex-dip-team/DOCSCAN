@@ -2,7 +2,7 @@
 docscan.detect.candidates -- Member A. Candidate quadrilaterals (PLAN A2).
 
     preprocess(scene, max_side)         -> (small_gray, scale)     scale = small / full
-    edge_maps(small_gray, cfg)          -> [binary uint8 maps]     Canny, morph gradient, bright paper
+    edge_maps(small_gray, cfg)          -> [binary uint8 maps]     Canny, morph gradient, text-free, paper
     contour_candidates(edge_map, cfg)   -> [Candidate]             (downscaled coordinates)
     hough_candidates(edge_map, cfg)     -> [Candidate]             (downscaled coordinates)
     nms_candidates(cands, iou_thresh)   -> [Candidate]
@@ -13,6 +13,7 @@ duplicates, but a document missed at this stage is lost for good.
 """
 from __future__ import annotations
 
+import itertools
 import logging
 from typing import List, Optional, Sequence, Tuple
 
@@ -71,6 +72,8 @@ def edge_maps(small_gray: np.ndarray, cfg, small_bgr: Optional[np.ndarray] = Non
     block = max(3, int(d.grad_block) | 1)
     maps.append(_close(cv2.adaptiveThreshold(grad, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY,
                                              block, float(d.grad_c)), k))
+    if d.text_free.enabled:
+        maps.append(text_free_edges(small_gray, cfg))
 
     if small_bgr is not None and small_bgr.ndim == 3:
         hsv = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2HSV)
@@ -80,6 +83,50 @@ def edge_maps(small_gray: np.ndarray, cfg, small_bgr: Optional[np.ndarray] = Non
         paper = cv2.morphologyEx(paper, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
         maps.append(_close(paper, 2 * k + 1))  # wider closing fills text holes in the page
     return maps
+
+
+def text_free_edges(small_gray: np.ndarray, cfg) -> np.ndarray:
+    """Page borders without the text. Where text runs up to a page's border (or under the page
+    lying on top of it), the other maps fuse text and border into one network and no page is a
+    closed outline. A grey closing wider than a stroke paints the text over with paper, so faint
+    page-on-page borders survive; edge pieces too short to be a page side (leftover glyphs,
+    specks) are dropped."""
+    t = cfg.detect.text_free
+    side = max(small_gray.shape[:2])
+    k = max(3, int(round(float(t.close_frac) * side)) | 1)
+    clean = cv2.morphologyEx(small_gray, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (k, k)))
+    e = cv2.Canny(clean, float(t.canny[0]), float(t.canny[1]))
+    n, lab, st, _ = cv2.connectedComponentsWithStats(e, connectivity=8)
+    keep = np.zeros(n, bool)
+    keep[1:] = np.maximum(st[1:, cv2.CC_STAT_WIDTH], st[1:, cv2.CC_STAT_HEIGHT]) >= float(t.min_len_frac) * side
+    return _close(keep[lab].astype(np.uint8) * 255, 3)
+
+
+def paper_faces(paper: np.ndarray, borders: np.ndarray, cfg) -> np.ndarray:
+    """The paper map cut into one region per page. Pages lying on each other form one bright
+    region; the text-free borders split it, but a faint border usually has gaps, through which
+    the pages would stay joined. Watershed on the distance to the nearest border or background
+    puts the missing piece of border at the narrowest place between two page interiors (one
+    marker per interior: distance peaks that stand out by h_frac of the highest one)."""
+    from scipy import ndimage as ndi
+    from skimage.morphology import h_maxima
+    from skimage.segmentation import watershed
+
+    region = ndi.binary_fill_holes(paper > 0)
+    free = region & (cv2.dilate(borders, np.ones((3, 3), np.uint8)) == 0)
+    dist = cv2.distanceTransform(free.astype(np.uint8), cv2.DIST_L2, 5)
+    if dist.max() <= 0:
+        return np.zeros_like(paper)
+    # markers on a 4x smaller copy (h_maxima is the slow step; one blob per interior is all we need)
+    small = cv2.resize(dist, None, fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA)
+    peaks = h_maxima(small, float(cfg.detect.text_free.face_h_frac) * float(small.max()))
+    markers, _ = ndi.label(peaks)
+    markers = cv2.resize(markers.astype(np.int32), dist.shape[::-1], interpolation=cv2.INTER_NEAREST)
+    markers[~free] = 0
+    lab = watershed(-dist, markers, mask=region)
+    # 1-px gaps between neighbouring regions, so each traces as its own outline
+    edge = cv2.morphologyEx(lab.astype(np.float32), cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8)) > 0
+    return ((lab > 0) & ~edge).astype(np.uint8) * 255
 
 
 # ----------------------------------------------------------------------------
@@ -124,6 +171,72 @@ def _reduce_to_quad(poly: np.ndarray, max_growth: float = 1.25) -> Optional[np.n
     if not cv2.isContourConvex(q.reshape(-1, 1, 2)) or quad_area(q) > max_growth * max(a0, 1e-6):
         return None
     return q
+
+
+def _clipped_area(poly: np.ndarray, quad: np.ndarray) -> float:
+    """Area of the (possibly non-convex) polygon `poly` inside the convex `quad`
+    (Sutherland-Hodgman: clip by each side of the quad in turn)."""
+    q = quad.astype(np.float64)
+    if cv2.contourArea(q.astype(np.float32), oriented=True) < 0:
+        q = q[::-1]
+    out = [np.asarray(v, np.float64) for v in poly]
+    for i in range(4):
+        a, b = q[i - 1], q[i]
+        inside = lambda p: (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]) >= 0
+        src, out = out, []
+        for j, cur in enumerate(src):
+            prev = src[j - 1]
+            if inside(cur):
+                if not inside(prev):
+                    out.append(_line_intersection(prev, cur, a, b))
+                out.append(cur)
+            elif inside(prev):
+                out.append(_line_intersection(prev, cur, a, b))
+        out = [v for v in out if v is not None]
+        if len(out) < 3:
+            return 0.0
+    return float(cv2.contourArea(np.asarray(out, np.float32)))
+
+
+def _enclosing_quads(contour: np.ndarray, max_growth: float, keep: int = 3,
+                     min_side_frac: float = 0.06) -> List[np.ndarray]:
+    """The smallest convex quads whose four sides lie along sides of the outline and that
+    contain (nearly) all of it. For the visible part of a partly covered page this keeps the
+    page's own sides and drops the border of the page on top: that border cuts the paper at a
+    slant, so a quad built on it leaves the corner of paper beyond it outside, while extending
+    the page's own sides restores the hidden corner. (_reduce_to_quad, shortest side first, gets
+    this wrong when the covering border is long.) Up to `keep` distinct quads, smallest first:
+    the classifier picks among them."""
+    peri = cv2.arcLength(contour, True)
+    p = cv2.approxPolyDP(contour, 0.01 * peri, True).reshape(-1, 2).astype(np.float64)
+    n = len(p)
+    if n < 5 or n > 14:
+        return []
+    sides = [i for i in range(n) if np.linalg.norm(p[(i + 1) % n] - p[i]) >= min_side_frac * peri]
+    a0 = float(cv2.contourArea(p.astype(np.float32)))
+    found = []
+    for combo in itertools.combinations(sides, 4):
+        corners = []
+        for a, b in zip(combo, combo[1:] + combo[:1]):
+            x = _line_intersection(p[a], p[(a + 1) % n], p[b], p[(b + 1) % n])
+            if x is None:
+                break
+            corners.append(x)
+        if len(corners) < 4:
+            continue
+        q = np.asarray(corners, np.float32)
+        qa = quad_area(q)
+        if qa > max_growth * a0 or not is_convex_quad(q):
+            continue
+        if _clipped_area(p, q) >= 0.97 * a0:
+            found.append((qa, q))
+    out: List[np.ndarray] = []
+    for _, q in sorted(found, key=lambda t: t[0]):
+        if all(quad_iou(q, k) < 0.85 for k in out):
+            out.append(q)
+            if len(out) == keep:
+                break
+    return out
 
 
 def contour_candidates(edge_map: np.ndarray, cfg, retrieval: int = cv2.RETR_LIST) -> List[Candidate]:
@@ -181,6 +294,28 @@ def contour_candidates(edge_map: np.ndarray, cfg, retrieval: int = cv2.RETR_LIST
         qa = quad_area(quad)
         out.append(Candidate(cand_id=-1, quad=quad, contour=c.astype(np.int32), source="contour",
                              area=qa, quad_fit=float(np.clip(area / max(qa, 1e-6), 0.0, 1.0))))
+    return out
+
+
+def hidden_corner_candidates(region_map: np.ndarray, cfg) -> List[Candidate]:
+    """Quads of partly covered pages from their visible regions (paper_faces): the region's
+    outline includes the border of the page on top, so its own quad is the visible part only;
+    _enclosing_quads rebuilds the covered corners. Kept apart from the other candidates by
+    find_candidates: a completed page overlaps its visible part by more than the NMS threshold,
+    and both must reach the classifier."""
+    d = cfg.detect
+    img_area = float(region_map.shape[0] * region_map.shape[1])
+    contours, _ = cv2.findContours(region_map, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    out: List[Candidate] = []
+    for c in contours:
+        area = float(cv2.contourArea(c))
+        if area < d.min_area_frac * img_area:
+            continue
+        for q in _enclosing_quads(c, float(d.text_free.face_max_growth)):
+            if _quad_ok(q, img_area, cfg):
+                qa = quad_area(q)
+                out.append(Candidate(cand_id=-1, quad=q, contour=c.astype(np.int32), source="contour",
+                                     area=qa, quad_fit=float(np.clip(area / max(qa, 1e-6), 0.0, 1.0))))
     return out
 
 
@@ -430,10 +565,20 @@ def find_candidates(scene: np.ndarray, cfg) -> List[Candidate]:
         small, scale = _downscale(scene, int(d.max_side))
         gray, _ = preprocess(small, int(d.max_side), int(d.blur_ksize))
         maps = edge_maps(gray, cfg, small_bgr=small)
+        # the paper map (last) holds filled regions, not outlines; so do the per-page faces cut from it
+        regions = [maps.pop()]
+        if d.text_free.enabled and d.text_free.faces:
+            regions.append(paper_faces(regions[0], maps[-1], cfg))
         cands: List[Candidate] = []
+        cands += contour_candidates(regions[0], cfg, cv2.RETR_EXTERNAL)
+        if len(regions) > 1:
+            # a page region is a clean quad unless a missing border merged it with a neighbour;
+            # the quad of a merged region is a distorted page that still overlaps it enough to
+            # look like one (covered pages get their quads from hidden_corner_candidates)
+            cands += [c for c in contour_candidates(regions[1], cfg, cv2.RETR_EXTERNAL)
+                      if c.quad_fit >= float(d.text_free.face_min_fit)]
         for i, m in enumerate(maps):
-            is_region_map = i == 3  # the paper map (last) holds filled regions, not outlines
-            cs = contour_candidates(m, cfg, cv2.RETR_EXTERNAL if is_region_map else cv2.RETR_LIST)
+            cs = contour_candidates(m, cfg, cv2.RETR_LIST)
             cands += cs
             # Hough only on the thin Canny maps: the gradient map is thick and, on textured
             # desks, mostly texture (many lines, few page sides). Measured on 80 val scenes:
@@ -441,6 +586,9 @@ def find_candidates(scene: np.ndarray, cfg) -> List[Candidate]:
             if d.use_hough_fallback and i < 2 and len(cs) < int(d.hough.run_if_fewer_than):
                 cands += hough_candidates(m, cfg)
         cands = nms_candidates(cands, float(d.nms_iou))
+        if len(regions) > 1:  # completed covered pages: NMS among themselves, then drop exact repeats
+            hidden = nms_candidates(hidden_corner_candidates(regions[1], cfg), float(d.nms_iou))
+            cands += [h for h in hidden if all(quad_iou(h.quad, c.quad) <= 0.9 for c in cands)]
         # cap by outline quality first, then area: an area-only cap fills up with big texture
         # quads on cluttered desks and drops small documents (ID cards)
         cands = sorted(cands, key=lambda c: (_SOURCE_RANK.get(c.source, 9), -round(c.quad_fit, 1),

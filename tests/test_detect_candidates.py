@@ -173,3 +173,47 @@ def test_nms_keeps_one_of_duplicates():
     c3 = Candidate(2, q + 300, None, "contour", 8000.0, 0.9)
     kept = nms_candidates([c1, c2, c3], 0.7)
     assert [c.cand_id for c in kept] == [1, 2]  # contour beats hough for the duplicate pair
+
+
+def _stacked_pages_scene():
+    """Two printed pages on black, the front one covering the lower page's bottom-right corner.
+    Text runs to both pages' edges; the only border between the pages is the front page's soft
+    shadow (a few px wide, as in a photo of overlapping sheets)."""
+    import cv2
+    rng = get_rng(3)
+    img = np.zeros((900, 1200, 3), np.float32)
+    lower = np.array([[80, 60], [640, 80], [620, 820], [60, 800]], np.float32)
+    front = np.array([[420, 340], [1120, 330], [1150, 880], [400, 870]], np.float32)
+    for q in (lower, front):
+        mask = np.zeros(img.shape[:2], np.uint8)
+        cv2.fillConvexPoly(mask, q.astype(np.int32), 255)
+        sh = cv2.GaussianBlur(cv2.dilate(mask, np.ones((15, 15), np.uint8)), (0, 0), 6) / 255.0
+        img *= 1 - 0.35 * sh[..., None]                   # soft shadow around the page
+        page = np.full(img.shape, 245, np.float32)
+        x0, y0, y1 = q[:, 0].min(), q[:, 1].min(), q[:, 1].max()
+        for y in np.arange(y0 + 34, y1 - 4, 24):         # dense lines of text, up to the edges
+            words = " ".join("".join(chr(97 + int(c)) for c in rng.integers(0, 26, int(rng.integers(2, 9))))
+                             for _ in range(40))
+            cv2.putText(page, words, (int(x0) - 3, int(y)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (30, 30, 30), 1, cv2.LINE_AA)
+        img[mask > 0] = page[mask > 0]
+    return np.clip(img, 0, 255).astype(np.uint8), lower, front
+
+
+def test_stacked_pages_with_text_to_the_edges_get_their_own_quads(cfg):
+    """Text fused with the page borders and a faint page-on-page border used to leave no page
+    closed: only the outline of both pages together was a candidate. The text-free map and the
+    per-page regions give each page a quad, and the covered corner of the lower page is rebuilt."""
+    img, lower, front = _stacked_pages_scene()
+    quads = [c.quad for c in find_candidates(img, cfg)]
+    assert match_quads(quads, [front], 0.9)
+    assert match_quads(quads, [lower], 0.85)
+
+
+def test_enclosing_quad_rebuilds_a_covered_corner():
+    """The visible part of a page whose corner is covered: the covering border is not a page
+    side, so the smallest enclosing quad extends the page's own sides to the hidden corner."""
+    from docscan.detect.candidates import _enclosing_quads
+    page = np.array([[0, 0], [400, 0], [400, 500], [0, 500]], np.float32)
+    visible = np.array([[0, 0], [400, 0], [400, 260], [300, 270], [200, 500], [0, 500]], np.int32)
+    quads = _enclosing_quads(visible.reshape(-1, 1, 2), max_growth=1.8)
+    assert match_quads(quads, [page], 0.97)   # among the few kept: the classifier picks

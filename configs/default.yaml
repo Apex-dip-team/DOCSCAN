@@ -50,6 +50,15 @@ detect:
   grad_c: -4                  # pixel must exceed the local mean by 4 grey levels
   paper_s_max: 60             # edge map (c): "bright paper" = low saturation ...
   paper_v_min: 140            # ... and high value (raised to Otsu of V when that is higher)
+  text_free:                  # edge map (d): page borders after painting the text over (text that
+    enabled: true             # runs into a border otherwise fuses with it and no page is closed)
+    close_frac: 0.009         # grey closing kernel / downscaled long side (9 px at 1000: wider than a stroke)
+    canny: [15, 40]
+    min_len_frac: 0.08        # edge pieces shorter than this x long side are glyph leftovers
+    faces: true               # also cut the paper map into one region per page along these borders
+    face_h_frac: 0.25         # watershed marker = distance peak standing out by this x the highest peak
+    face_max_growth: 1.8      # a covered page's quad may be up to this x its visible region
+    face_min_fit: 0.9         # a page region's own quad must fill this much of it
   use_hough_fallback: true
   hough:
     rho: 1
