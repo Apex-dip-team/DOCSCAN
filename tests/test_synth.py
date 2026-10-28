@@ -98,6 +98,23 @@ def test_build_split_layout_resumable(cfg, tmp_path):
     assert {p: p.stat().st_mtime_ns for p in paths} == before
 
 
+def test_plain_pages_have_their_own_stream(cfg, pools):
+    """plain_prob=0 gives exactly the old scene; plain_prob=1 changes only text pages and keeps
+    every quad (the main stream is consumed as before)."""
+    a, ann_a, _ = _gen(cfg, pools, 11, "T1")
+    b, ann_b = generate_scene(get_rng(11), cfg, pools, "T1", scene_id="s11", seed=11, plain_prob=0.0)
+    assert np.array_equal(a, b)
+    for seed in range(4):
+        _, ann0, _ = _gen(cfg, pools, seed, "T1")
+        _, ann1 = generate_scene(get_rng(seed), cfg, pools, "T1", scene_id=f"s{seed}", seed=seed, plain_prob=1.0)
+        assert [o.subtype for o in ann0.objects] == [o.subtype for o in ann1.objects]
+        for o0, o1 in zip(ann0.objects, ann1.objects):
+            if o0.subtype in ("note", "receipt"):
+                assert o1.text and o1.text.isascii()
+            else:
+                assert np.allclose(o0.quad, o1.quad) and o0.text == o1.text
+
+
 def test_closeup_scenes_have_large_pages_and_leave_normal_scenes_alone(cfg, pools):
     from docscan.data.synth import is_closeup
     from docscan.geometry import quad_area

@@ -5,7 +5,7 @@ import cv2
 import numpy as np
 import pytest
 from docscan.data.assets import (BackgroundPool, hash_split, load_wordlist, make_distractor,
-                                 render_text_page)
+                                 render_plain_page, render_text_page)
 from docscan.data.midv import index_midv, rectified_template, split_midv
 from docscan.io_utils import get_rng
 from docscan.types import DISTRACTOR_SUBTYPES
@@ -24,6 +24,20 @@ def test_render_text_page(subtype, wh):
     # ink is present: a text page is clearly darker somewhere than blank paper
     assert (cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) < 128).mean() > 0.002
     img2, text2 = render_text_page(get_rng(1), wh, subtype)
+    assert text == text2 and np.array_equal(img, img2)
+
+
+@pytest.mark.parametrize("subtype,wh", [("note", (700, 1000)), ("note", (1000, 700)), ("receipt", (350, 900))])
+def test_render_plain_page(subtype, wh):
+    from docscan.config import load_config
+    pc = load_config().synth.plain_page
+    for seed in range(4):
+        img, text = render_plain_page(get_rng(seed), wh, subtype, pc)
+        assert img.shape == (wh[1], wh[0], 3) and img.dtype == np.uint8
+        lines = text.split("\n")
+        assert len(lines) >= 3 and all(line.strip() for line in lines) and text.isascii()
+        assert (cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) < 128).mean() > 0.002
+    img2, text2 = render_plain_page(get_rng(3), wh, subtype, pc)
     assert text == text2 and np.array_equal(img, img2)
 
 

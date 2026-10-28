@@ -15,7 +15,8 @@ pip install -e .
 ```
 
 OCR also needs the Tesseract program: `sudo apt install tesseract-ocr` (Ubuntu),
-`brew install tesseract` (macOS), or the UB-Mannheim installer on Windows.
+`brew install tesseract` (macOS), or the UB-Mannheim installer on Windows. It needs the English
+data (`tesseract --list-langs` must show `eng`).
 
 Check that it works:
 
@@ -43,6 +44,8 @@ python -m docscan.data.midv --export-real --out data/midv_real/test
 
 Datasets go in `data/raw/` (`midv500/`, `dtd/`). Without them the generator still works, using
 made-up desk textures and no ID cards. Nothing under `data/` or `results/` is committed.
+The classifier in `models/` was trained with both datasets; one trained without MIDV-500 has never
+seen an ID card and rejects most of them, so retrain only with `data/raw/midv500` in place.
 
 ## Repo structure
 

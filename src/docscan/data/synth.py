@@ -31,7 +31,7 @@ from ..config import Config, load_config, resolve_path
 from ..geometry import is_convex_quad, quad_area, quad_bbox, quad_edge_lengths
 from ..io_utils import ensure_dir, get_rng, write_json
 from ..types import CONTRACT_VERSION, TIERS, SceneAnnotation, SceneObject, annotation_to_dict
-from .assets import BackgroundPool, dark_desk, make_distractor_rgba, render_text_page
+from .assets import BackgroundPool, dark_desk, make_distractor_rgba, render_plain_page, render_text_page
 from .midv import MidvDoc, index_midv, rectified_template, split_midv
 
 log = logging.getLogger("docscan.data.synth")
@@ -272,10 +272,13 @@ def _long_side_frac(s, kind: str, subtype: str) -> Tuple[float, float]:
     return tuple(s.doc_long_side_frac if kind == "document" else s.distractor_long_side_frac)
 
 
-def _make_object(rng, s, pools: ScenePools, kind: str, subtype: str, canvas_long: int, closeup=None):
+def _make_object(rng, s, pools: ScenePools, kind: str, subtype: str, canvas_long: int, closeup=None,
+                 plain_rng=None, plain_prob: float = 0.0):
     """Source image for one object. Returns dict(img, alpha, text, source, template_rel_key, size_wh).
     `closeup`: the scene's close-up settings (cfg.synth.closeup) or None: documents are larger
-    and notes are full printed pages (small margins, many lines)."""
+    and notes are full printed pages (small margins, many lines).
+    `plain_rng`/`plain_prob`: with this probability a note/receipt is replaced by a plain page
+    (render_plain_page). It only uses `plain_rng`, so `rng` is consumed exactly as before."""
     tcfg = s.templates
     lo, hi = _long_side_frac(s, kind, subtype)
     if closeup is not None and kind == "document" and subtype != "id":
@@ -292,6 +295,11 @@ def _make_object(rng, s, pools: ScenePools, kind: str, subtype: str, canvas_long
         asp = rng.uniform(*(tcfg.note_aspect if subtype == "note" else tcfg.receipt_aspect))
         img, text = render_text_page(rng, (int(round(L * asp)), L), subtype, tcfg)
         source, tpl_key = "rendered", "own"
+        if plain_rng is not None and plain_prob > 0 and plain_rng.random() < plain_prob:
+            wh = (int(round(L * asp)), L)
+            if subtype == "note" and plain_rng.random() < float(s.plain_page.landscape_prob):
+                wh = (L, int(round(L * asp)))
+            img, text = render_plain_page(plain_rng, wh, subtype, s.plain_page)
     else:
         asp = rng.uniform(*_DISTRACTOR_ASPECT[subtype])
         # distractors are rendered near their final size (no template is stored)
@@ -309,13 +317,15 @@ def _make_object(rng, s, pools: ScenePools, kind: str, subtype: str, canvas_long
 def generate_scene(rng: np.random.Generator, cfg, pools: ScenePools, tier: str, *,
                    scene_id: str = "scene", seed: int = 0,
                    template_sink: Optional[Dict[str, np.ndarray]] = None,
-                   closeup: bool = False) -> Tuple[np.ndarray, SceneAnnotation]:
+                   closeup: bool = False, plain_prob: float = 0.0) -> Tuple[np.ndarray, SceneAnnotation]:
     """Generate one cluttered desk scene of the given tier (PLAN A1.5).
 
     Returns (scene BGR uint8 (H,W,3), SceneAnnotation with paths relative to the split root).
     Template images that must be written are put in `template_sink` (rel path -> BGR).
     closeup: a phone-style shot of a few pages filling much of the frame (cfg.synth.closeup):
     large pages, often full printed pages, stronger perspective, often a plain dark surface.
+    plain_prob: share of notes/receipts drawn as plain pages (cfg.synth.plain_page), from a
+    stream of their own: with 0 the scene is exactly what it was before plain pages existed.
     """
     if tier not in TIERS:
         raise ValueError(f"tier must be one of {TIERS}")
@@ -344,7 +354,9 @@ def generate_scene(rng: np.random.Generator, cfg, pools: ScenePools, tier: str, 
     order.remove(first_doc)
     order = [first_doc] + order
     kinds, subtypes = [kinds[i] for i in order], [subtypes[i] for i in order]
-    objs = [_make_object(rng, s, pools, k, st, canvas_long, cu) for k, st in zip(kinds, subtypes)]
+    plain_rng = np.random.default_rng([int(seed), 0x91A1]) if plain_prob > 0 else None
+    objs = [_make_object(rng, s, pools, k, st, canvas_long, cu, plain_rng, plain_prob)
+            for k, st in zip(kinds, subtypes)]
 
     # 2. one camera for the whole scene (O1); desk region that the canvas sees
     H = _camera(rng, cw, ch, float(cu.perspective_jitter_frac if cu is not None else s.perspective_jitter_frac))
@@ -458,7 +470,8 @@ def is_closeup(seed: int, prob: float) -> bool:
     return prob > 0 and float(np.random.default_rng([int(seed), 0xC105E]).random()) < prob
 
 
-def _build_one(seed: int, cfg, pools: ScenePools, root: Path, closeup_prob: float = 0.0) -> str:
+def _build_one(seed: int, cfg, pools: ScenePools, root: Path, closeup_prob: float = 0.0,
+               plain_prob: float = 0.0) -> str:
     s = cfg.synth
     rng = get_rng(seed)
     tp = s.tier_probs.to_dict()
@@ -467,7 +480,7 @@ def _build_one(seed: int, cfg, pools: ScenePools, root: Path, closeup_prob: floa
     sink: Dict[str, np.ndarray] = {}
     sid = scene_id_for(seed)
     scene, ann = generate_scene(rng, cfg, pools, tier, scene_id=sid, seed=seed, template_sink=sink,
-                                closeup=is_closeup(seed, closeup_prob))
+                                closeup=is_closeup(seed, closeup_prob), plain_prob=plain_prob)
     quality = int(rng.integers(s.jpeg_quality[0], s.jpeg_quality[1] + 1))
     for rel, img in sink.items():
         if not (root / rel).exists():  # shared MIDV templates are written once
@@ -483,13 +496,16 @@ def _build_one(seed: int, cfg, pools: ScenePools, root: Path, closeup_prob: floa
 _WORKER: Dict[str, object] = {}
 
 
-def _init_worker(cfg, split: str, raw_root, root: str, closeup_prob: float = 0.0) -> None:
+def _init_worker(cfg, split: str, raw_root, root: str, closeup_prob: float = 0.0,
+                 plain_prob: float = 0.0) -> None:
     logging.basicConfig(level=logging.WARNING)
-    _WORKER.update(cfg=cfg, pools=make_pools(cfg, split, raw_root), root=Path(root), closeup_prob=closeup_prob)
+    _WORKER.update(cfg=cfg, pools=make_pools(cfg, split, raw_root), root=Path(root),
+                   closeup_prob=closeup_prob, plain_prob=plain_prob)
 
 
 def _worker_build(seed: int) -> str:
-    return _build_one(seed, _WORKER["cfg"], _WORKER["pools"], _WORKER["root"], _WORKER["closeup_prob"])
+    return _build_one(seed, _WORKER["cfg"], _WORKER["pools"], _WORKER["root"], _WORKER["closeup_prob"],
+                      _WORKER["plain_prob"])
 
 
 def build_split(split: str, cfg, out_root, n: Optional[int] = None, *, workers: int = 1,
@@ -501,6 +517,7 @@ def build_split(split: str, cfg, out_root, n: Optional[int] = None, *, workers: 
     offset = int(getattr(s.seed_offsets, split))
     if closeup_prob is None:
         closeup_prob = float(getattr(s.closeup.prob, split))
+    plain_prob = float(getattr(s.plain_page.prob, split))
     root = ensure_dir(out_root)
     for sub in ("scenes", "annotations", "templates/midv"):
         ensure_dir(root / sub)
@@ -518,18 +535,18 @@ def build_split(split: str, cfg, out_root, n: Optional[int] = None, *, workers: 
     if workers > 1 and len(todo) > 1:
         from concurrent.futures import ProcessPoolExecutor
         with ProcessPoolExecutor(workers, initializer=_init_worker,
-                                 initargs=(cfg, split, raw_root, str(root), closeup_prob)) as ex:
+                                 initargs=(cfg, split, raw_root, str(root), closeup_prob, plain_prob)) as ex:
             for _ in ex.map(_worker_build, todo, chunksize=4):
                 bar.update(1)
     else:
         for seed in todo:
-            _build_one(seed, cfg, pools, root, closeup_prob)
+            _build_one(seed, cfg, pools, root, closeup_prob, plain_prob)
             bar.update(1)
     bar.close()
 
     write_json(root / "manifest.json", {
         "version": DATASET_VERSION, "split": split, "n_scenes": n, "seed_offset": offset,
-        "config_hash": config_hash(cfg), "contract_version": CONTRACT_VERSION, "closeup_prob": closeup_prob,
+        "config_hash": config_hash(cfg), "contract_version": CONTRACT_VERSION, "closeup_prob": closeup_prob, "plain_prob": plain_prob,
         "midv_doc_ids": [d.doc_id for d in pools.midv_docs],
         "background_ids": list(pools.backgrounds.ids),
     })

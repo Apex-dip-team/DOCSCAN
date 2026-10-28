@@ -3,6 +3,7 @@ docscan.data.assets -- Member A. Source images for the synthetic scene generator
 
 PUBLIC (used by data/synth.py only):
     render_text_page(rng, size_wh, subtype)  -> (BGR, text)   # subtype "note" | "receipt"
+    render_plain_page(rng, size_wh, subtype, pcfg) -> (BGR, text)  # stroke font, often framed
     make_distractor(rng, subtype, size_wh)   -> BGR           # DISTRACTOR_SUBTYPES
     BackgroundPool(raw_root, split)          .sample(rng, canvas_wh) -> BGR
                                              .sample_texture(rng, size_wh) -> BGR
@@ -264,6 +265,58 @@ def render_text_page(rng: np.random.Generator, size_wh: Tuple[int, int], subtype
     lines = (_render_note if subtype == "note" else _render_receipt)(rng, draw, w, h, ink, tcfg)
     bgr = cv2.cvtColor(np.asarray(pil), cv2.COLOR_RGB2BGR)
     return _paper_grain(rng, bgr, sigma=float(rng.uniform(1.0, 3.0))), "\n".join(lines)
+
+
+_HERSHEY = (cv2.FONT_HERSHEY_SIMPLEX, cv2.FONT_HERSHEY_DUPLEX, cv2.FONT_HERSHEY_COMPLEX,
+            cv2.FONT_HERSHEY_TRIPLEX, cv2.FONT_HERSHEY_PLAIN)
+
+
+def render_plain_page(rng: np.random.Generator, size_wh: Tuple[int, int], subtype: str,
+                      pcfg) -> Tuple[np.ndarray, str]:
+    """A simply printed page: OpenCV stroke font, large text, often a printed frame or form rules
+    (forms, certificates, quick printouts). Same contract as `render_text_page`: `text` is
+    exactly the drawn lines. `pcfg` is `cfg.synth.plain_page`."""
+    if subtype not in ("note", "receipt"):
+        raise ValueError(f"render_plain_page: subtype must be note|receipt, got {subtype!r}")
+    w, h = int(size_wh[0]), int(size_wh[1])
+    img = np.full((h, w, 3), int(rng.integers(232, 252)), np.uint8)
+    ink = (int(rng.integers(10, 70)),) * 3
+    font = _HERSHEY[int(rng.integers(0, len(_HERSHEY)))]
+    base_h = cv2.getTextSize("Ag", font, 1.0, 1)[0][1]
+    glyph_h = h * rng.uniform(*pcfg.font_frac) if subtype == "note" else w * rng.uniform(*pcfg.receipt_font_frac)
+    scale = max(0.3, glyph_h / max(base_h, 1))
+    thick = max(1, int(round(scale * rng.uniform(1.0, 2.0))))
+    pad = 0
+    if rng.random() < float(pcfg.frame_prob):  # printed frame, like a form or a certificate
+        inset = int(round(min(w, h) * rng.uniform(*pcfg.frame_inset_frac)))
+        ft = max(1, int(round(min(w, h) * rng.uniform(*pcfg.frame_thick_frac))))
+        cv2.rectangle(img, (inset, inset), (w - 1 - inset, h - 1 - inset), ink, ft, cv2.LINE_AA)
+        pad = inset + ft
+    mx = pad + int(w * rng.uniform(0.03, 0.08))
+    usable = w - mx - pad - int(w * 0.03)
+    line_h = int(glyph_h * rng.uniform(1.6, 2.2))
+    rules = rng.random() < float(pcfg.rule_prob)
+    lines: List[str] = []
+    y = pad + int(h * rng.uniform(0.03, 0.08)) + int(glyph_h)
+    while y <= h - pad - int(h * 0.03):
+        words: List[str] = []
+        target = usable * rng.uniform(0.4, 1.0)
+        for wd in _words(rng, 12):
+            wd = wd.encode("ascii", "ignore").decode() or "x"  # stroke fonts are ASCII only
+            if cv2.getTextSize(" ".join(words + [wd]), font, scale, thick)[0][0] > target:
+                break
+            words.append(wd)
+        if not words:
+            break
+        line = " ".join(words)
+        cv2.putText(img, line, (mx, y), font, scale, ink, thick, cv2.LINE_AA)
+        if rules:  # a form field: a rule after the label
+            x0 = mx + cv2.getTextSize(line, font, scale, thick)[0][0] + int(glyph_h * 0.5)
+            if x0 < mx + usable - glyph_h:
+                cv2.line(img, (x0, y + 2), (mx + usable, y + 2), ink, max(1, thick // 2), cv2.LINE_AA)
+        lines.append(line)
+        y += line_h
+    return _paper_grain(rng, img, sigma=float(rng.uniform(0.5, 2.5))), "\n".join(lines)
 
 
 # ----------------------------------------------------------------------------

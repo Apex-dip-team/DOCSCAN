@@ -182,6 +182,16 @@ synth:
     dense_page_prob: 0.6        # notes as full printed pages: text runs close to the edges
     dense_page: {note_margin_frac: [[0.03, 0.06], [0.03, 0.06]], note_font_frac: [0.016, 0.026], note_lines: [20, 45]}
 
+  plain_page:                 # simply printed pages: stroke font, large text, often framed (forms)
+    prob: {train: 0.2, val: 0.0, test: 0.0}   # share of notes/receipts; val/test unchanged
+    font_frac: [0.03, 0.08]   # note glyph height / page height
+    receipt_font_frac: [0.04, 0.07]   # receipt glyph height / page width
+    landscape_prob: 0.3
+    frame_prob: 0.6
+    frame_inset_frac: [0.0, 0.04]     # of the short side
+    frame_thick_frac: [0.004, 0.015]
+    rule_prob: 0.3            # form fields: a rule after each label
+
 # ------------------------------- MEMBER B ------------------------------------
 pipeline:
   max_scene_side: 2000        # inputs larger than this (phone photos) are downscaled first
