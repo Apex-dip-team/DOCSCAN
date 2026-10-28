@@ -18,6 +18,10 @@ OCR also needs the Tesseract program: `sudo apt install tesseract-ocr` (Ubuntu),
 `brew install tesseract` (macOS), or the UB-Mannheim installer on Windows. It needs the English
 data (`tesseract --list-langs` must show `eng`).
 
+The first scan downloads the ImageNet weights of a small network (MobileNetV3, about 10 MB, into
+`data/cache/torch`) that breaks ties in the document classifier. Offline, it logs one warning and
+the classifier decides alone; `cascade.dl.enabled: false` in the config turns it off.
+
 Check that it works:
 
 ```bash

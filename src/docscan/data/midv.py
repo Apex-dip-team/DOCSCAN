@@ -9,6 +9,7 @@ PUBLIC (used only inside A's generator):
 CLI:
     python -m docscan.data.midv --download data/raw/midv500
     python -m docscan.data.midv --export-real --out data/midv_real/test
+    python -m docscan.data.midv --export-real --split val --out data/midv_real/val   # dev set
 
 Expected layout (one folder per document type, e.g. after unzipping `01_alb_id.zip`):
 
@@ -218,23 +219,27 @@ def _visible_in_frame(q: np.ndarray, w: int, h: int) -> float:
 
 def export_midv_real(raw_root, out_root, every_nth: int = 3, *, cfg=None,
                      clips: Sequence[str] = REAL_CLIPS, max_side: int = 2000,
-                     jpeg_quality: int = 95) -> Path:
+                     jpeg_quality: int = 95, split: str = "test") -> Path:
     """A1.7: real cluttered photos of the TEST-split document types (no leakage into training),
     written in the standard split layout (scenes/, annotations/, templates/, manifest.json), so the
     benchmark runs on it unchanged. One `document` object per frame: the MIDV GT quad (document's
     own corner order), tier T0, `visible_fraction` = fraction of the quad inside the frame, the
     shared MIDV template, `source="midv500/<doc>/<frame>"`. Frames over `max_side` are downscaled
     (quads too). Other paper visible in a frame is unlabelled, so it counts as a false positive.
-    Resumable: finished frames are skipped."""
+    Resumable: finished frames are skipped.
+    split="val": the same for the val-split types, a real-photo DEV set for tuning (the test
+    photos stay untouched)."""
     from ..config import load_config
     from ..io_utils import ensure_dir, write_json
     from ..types import CONTRACT_VERSION, SceneAnnotation, SceneObject, annotation_to_dict
 
     cfg = cfg or load_config()
     s = cfg.synth
-    docs = split_midv(index_midv(raw_root), tuple(s.split_fracs), int(s.split_seed))["test"]
+    if split not in ("val", "test"):
+        raise ValueError(f"split must be val|test (train types are seen in training), got {split!r}")
+    docs = split_midv(index_midv(raw_root), tuple(s.split_fracs), int(s.split_seed))[split]
     if not docs:
-        raise FileNotFoundError(f"no test-split MIDV document types under {raw_root}")
+        raise FileNotFoundError(f"no {split}-split MIDV document types under {raw_root}")
     out = ensure_dir(out_root)
     for sub in ("scenes", "annotations", "templates/midv"):
         ensure_dir(out / sub)
@@ -271,11 +276,11 @@ def export_midv_real(raw_root, out_root, every_nth: int = 3, *, cfg=None,
                 write_json(out / "annotations" / f"{sid}.json", annotation_to_dict(ann))  # last: marks done
                 n += 1
     write_json(out / "manifest.json", {
-        "version": "midv_real_v1", "split": "test", "n_scenes": n, "seed_offset": 0,
+        "version": "midv_real_v1", "split": split, "n_scenes": n, "seed_offset": 0,
         "config_hash": "", "contract_version": CONTRACT_VERSION, "clips": list(clips), "every_nth": int(every_nth),
         "midv_doc_ids": [d.doc_id for d in docs], "background_ids": [], "skipped_frames": skipped,
     })
-    log.info("exported %d real frames of %d test types (%d skipped) to %s", n, len(docs), skipped, out)
+    log.info("exported %d real frames of %d %s types (%d skipped) to %s", n, len(docs), split, skipped, out)
     return out
 
 
@@ -348,6 +353,8 @@ if __name__ == "__main__":
     ap.add_argument("--raw-root", default="data/raw/midv500")
     ap.add_argument("--out", default="data/midv_real/test")
     ap.add_argument("--every-nth", type=int, default=3)
+    ap.add_argument("--split", default="test", choices=("val", "test"),
+                    help="document types to export (val = real-photo dev set for tuning)")
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     if a.download:
@@ -355,6 +362,7 @@ if __name__ == "__main__":
         print("all 50 documents present" if not missing else f"{len(missing)} still missing, first: {missing[0]}")
     elif a.export_real:
         from ..config import resolve_path
-        print("wrote", export_midv_real(resolve_path(a.raw_root), resolve_path(a.out), a.every_nth))
+        print("wrote", export_midv_real(resolve_path(a.raw_root), resolve_path(a.out), a.every_nth,
+                                            split=a.split))
     else:
         ap.print_help()

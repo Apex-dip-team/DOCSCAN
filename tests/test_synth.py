@@ -86,6 +86,7 @@ def test_build_split_layout_resumable(cfg, tmp_path):
     assert len(paths) == 3
     man = read_json(root / "manifest.json")
     assert man["version"] == "synth_v1" and man["n_scenes"] == 3 and man["seed_offset"] == 10000
+    assert man["plain_prob"] == 0.0 and man["closeup_prob"] == 0.0   # train-only augmentations
     for p in paths:
         ann = load_annotation(p)
         assert ann.scene_id == p.stem and ann.seed >= 10000

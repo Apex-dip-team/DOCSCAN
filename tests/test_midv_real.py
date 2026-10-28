@@ -56,3 +56,18 @@ def test_export_only_test_types_and_valid_layout(tmp_path):
     before = {p: p.stat().st_mtime_ns for p in paths}
     export_midv_real(raw, out, every_nth=1)
     assert {p: p.stat().st_mtime_ns for p in paths} == before
+
+
+def test_export_val_types_for_a_dev_set(tmp_path):
+    import pytest
+    ids = _split_ids()
+    raw = tmp_path / "midv500"
+    val_id, test_id = ids["val"][0], ids["test"][0]
+    _fake_doc(raw, val_id)
+    _fake_doc(raw, test_id)
+    out = export_midv_real(raw, tmp_path / "dev", every_nth=1, split="val")
+    paths = list_annotations(out)
+    assert paths and all(p.stem.startswith(val_id) for p in paths)   # never a test type
+    assert read_json(out / "manifest.json")["split"] == "val"
+    with pytest.raises(ValueError):
+        export_midv_real(raw, tmp_path / "x", split="train")         # train types were seen in training
