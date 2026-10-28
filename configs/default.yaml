@@ -107,8 +107,9 @@ cascade:
   dedup_iou: 0.5              # (v1.1) accepted duplicates: IoU above this ...
   dedup_containment: 0.8      # ... or intersection / smaller area above this -> keep the higher score
   dl:                         # stage 3: tie-breaker, ambiguous candidates only (STRETCH)
-    enabled: false            # measured on val (A6.1): P 0.914 -> 0.943, R 0.875 -> 0.856, F1 +0.004, +0.09 s/scene;
-                              # off by default (needs torch + a one-time weight download)
+    enabled: true             # val detection F1 0.849 -> 0.863 (95% CI +0.005..+0.024), real MIDV photos
+                              # 0.539 -> 0.613; ~+0.09 s/scene. Needs torch + a one-time weight download;
+                              # without them it warns once and ambiguous candidates use p_ml
     backbone: mobilenet_v3_small
     head_path: models/cascade_dl_head.joblib
     input_size: 128
