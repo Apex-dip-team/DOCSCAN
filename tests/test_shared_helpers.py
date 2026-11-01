@@ -15,11 +15,13 @@ def test_write_json_accepts_numpy_scalars(tmp_path):
     assert read_json(p) == {"b": True, "i": 3, "f": 0.25}
 
 
-def test_resolve_path_anchors_relative_paths_at_repo_root():
+def test_resolve_path_anchors_relative_paths_at_repo_root(tmp_path):
     assert resolve_path("models/cascade_ml.joblib") == REPO_ROOT / "models" / "cascade_ml.joblib"
     assert (REPO_ROOT / "configs" / "default.yaml").exists()
-    absolute = Path("/tmp/somewhere/file.txt")
-    assert resolve_path(absolute) == absolute
+    # tmp_path is absolute on every OS ("/tmp/..." has no drive letter, so on Windows it is relative)
+    absolute = tmp_path / "somewhere" / "file.txt"
+    assert absolute.is_absolute() and resolve_path(absolute) == absolute
+    assert resolve_path(str(absolute)) == absolute
 
 
 def test_validator_explains_numpy_scalars():
