@@ -41,6 +41,21 @@ def is_duplicate(a: np.ndarray, b: np.ndarray, cfg) -> bool:
     return float(inter) / small > float(cfg.cascade.dedup_containment)
 
 
+def _is_piece_of(piece: Detection, container: Detection, cfg) -> bool:
+    """`piece` lies inside the larger `container` (intersection / area(piece) above
+    dedup_containment) without being a near-copy of it (IoU <= dedup_iou), and the container is a
+    clean quadrilateral (fitting at least as well as the piece) that scores about as high."""
+    c = cfg.cascade
+    if container.quad_fit < max(float(c.dedup_container_min_fit), piece.quad_fit) or             container.score < piece.score - float(c.dedup_container_score_margin):
+        return False
+    small, big = piece.quad, container.quad
+    a_s, a_b = quad_area(small), quad_area(big)
+    if a_s <= 1e-6 or a_b <= a_s or quad_iou(small, big) > float(cfg.cascade.dedup_iou):
+        return False
+    inter, _ = cv2.intersectConvexConvex(np.ascontiguousarray(small, np.float32), np.ascontiguousarray(big, np.float32))
+    return float(inter) / a_s > float(cfg.cascade.dedup_containment)
+
+
 def decide(cands: Sequence[Candidate], feats: np.ndarray, cfg, model: Optional[dict],
            dl_fn: Optional[Callable[[List[int], np.ndarray], np.ndarray]] = None) -> List[Detection]:
     """Cascade decisions for candidates whose feature rows are given (no image needed, so the
@@ -90,13 +105,28 @@ def decide(cands: Sequence[Candidate], feats: np.ndarray, cfg, model: Optional[d
     # better outline, then the larger area); the loser is rejected with decided_by unchanged.
     # Measured on val: "larger wins" is worse (rejection recall 0.83 -> 0.74), because among
     # near-identical duplicates the larger outline is usually not the best-fitting one.
+    # Exception (cascade.dedup_keep_container): a kept detection that lies inside a LARGER accepted
+    # one without being a near-copy of it (IoU <= dedup_iou) is a piece of a document (half a card
+    # cut along its photo, a strip of a page); the larger outline replaces it, but only if that
+    # outline is itself a clean quadrilateral (quad_fit >= dedup_container_min_fit) and scores
+    # about as high. A poorly fitting container is usually two touching pages merged into one
+    # outline, and then the "piece" is a real page. Measured: most cards lost to dedup on the
+    # real-photo dev set were beaten by such a piece.
     acc = sorted((d for d in dets if d.accepted), key=lambda d: (-d.score, -d.quad_fit, -quad_area(d.quad)))
+    keep_container = bool(getattr(c, "dedup_keep_container", False))
     kept: List[Detection] = []
     for d in acc:
-        if any(is_duplicate(d.quad, k.quad, cfg) for k in kept):
-            d.accepted = False
-        else:
+        dups = [k for k in kept if is_duplicate(d.quad, k.quad, cfg)]
+        if not dups:
             kept.append(d)
+        elif keep_container and all(_is_piece_of(k, d, cfg) for k in dups):
+            for k in dups:
+                k.accepted = False
+            # by identity: Detection's dataclass __eq__ compares numpy arrays and would raise
+            kept = [x for x in kept if not any(x is k for k in dups)]
+            kept.append(d)
+        else:
+            d.accepted = False
 
     dets.sort(key=lambda d: (not d.accepted, -quad_area(d.quad)))
     for i, d in enumerate(dets):

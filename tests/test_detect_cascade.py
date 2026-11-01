@@ -142,3 +142,49 @@ def test_label_rule():
     quads = [sq(0, 0), sq(4, 4), sq(300, 0), sq(0, 300), sq(450, 450)]
     assert _labels_standin(quads, ann, cfg, "ignore") == [1, -1, -1, 0, 0]
     assert _labels_standin(quads, ann, cfg, "positive") == [1, 1, -1, 0, 0]
+
+
+class _Seq(_Const):
+    """Stand-in estimator: the given P(document) per row, in order."""
+
+    def predict_proba(self, X):
+        p = np.asarray(self.p[:len(X)], float)
+        return np.stack([1 - p, p], axis=1)
+
+
+@pytest.mark.parametrize("keep_container,container_fit,winner", [
+    (False, 1.0, "piece"),       # default rule: the higher score wins
+    (True, 1.0, "container"),    # a clean larger outline replaces a piece of itself
+    (True, 0.6, "piece"),        # a badly fitting container (merged pages) does not
+])
+def test_piece_inside_container(cfg, keep_container, container_fit, winner):
+    from docscan.detect.cascade import decide
+    scene, cand = _scene_with(render_text_page(get_rng(7), (420, 600), "note")[0])
+    q = cand.quad
+    # left third of the page (IoU ~0.33 with it, like the card pieces seen on real photos)
+    half = order_quad(np.array([q[0], q[0] + (q[1] - q[0]) / 3, q[3] + (q[2] - q[3]) / 3, q[3]], np.float32))
+    piece = Candidate(0, half, None, "contour", quad_area(half), 0.95)
+    container = Candidate(1, q, None, "contour", quad_area(q), container_fit)
+    feats = np.stack([extract_features(scene, c, cfg) for c in (piece, container)])
+    cfg.cascade.dedup_keep_container = keep_container
+    dets = decide([piece, container], feats, cfg, {"model": _Seq([0.97, 0.95]), "feature_names": list(FEATURE_NAMES)})
+    acc = [d for d in dets if d.accepted]
+    assert len(acc) == 1
+    assert np.allclose(acc[0].quad, (half if winner == "piece" else q))
+
+
+def test_container_replaces_several_pieces(cfg):
+    """Two pieces (left and right third) inside one clean outline: both give way to it."""
+    from docscan.detect.cascade import decide
+    scene, cand = _scene_with(render_text_page(get_rng(8), (420, 600), "note")[0])
+    q = cand.quad
+    left = order_quad(np.array([q[0], q[0] + (q[1] - q[0]) / 3, q[3] + (q[2] - q[3]) / 3, q[3]], np.float32))
+    right = order_quad(np.array([q[1] - (q[1] - q[0]) / 3, q[1], q[2], q[2] - (q[2] - q[3]) / 3], np.float32))
+    cands = [Candidate(0, left, None, "contour", quad_area(left), 0.95),
+             Candidate(1, right, None, "contour", quad_area(right), 0.95),
+             Candidate(2, q, None, "contour", quad_area(q), 1.0)]
+    feats = np.stack([extract_features(scene, c, cfg) for c in cands])
+    cfg.cascade.dedup_keep_container = True
+    dets = decide(cands, feats, cfg, {"model": _Seq([0.98, 0.97, 0.96]), "feature_names": list(FEATURE_NAMES)})
+    acc = [d for d in dets if d.accepted]
+    assert len(acc) == 1 and np.allclose(acc[0].quad, q)

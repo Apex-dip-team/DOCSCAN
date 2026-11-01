@@ -227,6 +227,14 @@ def bootstrap(records: List[dict], seed: int, n_boot: int = N_BOOT) -> dict:
     return out
 
 
+def _upright(docs: List[dict]) -> dict:
+    out = {"all": float(np.mean([d["k"] == 0 for d in docs])) if docs else None, "n": len(docs)}
+    for st in sorted({d["subtype"] for d in docs}):
+        sub = [d for d in docs if d["subtype"] == st]
+        out[st] = float(np.mean([d["k"] == 0 for d in sub]))
+    return out
+
+
 def summarize(records: List[dict], seed: int = 0) -> dict:
     docs = [d for r in records for d in r["docs"]]
     full = [d for d in docs if d["visible_fraction"] >= 1.0]
@@ -237,7 +245,9 @@ def summarize(records: List[dict], seed: int = 0) -> dict:
                               "ssim_fully_visible": _stats([d.get("ssim") for d in full]),
                               "ssim_partly_covered": _stats([d.get("ssim") for d in part]),
                               "aspect_err": _stats([d.get("aspect_err") for d in docs]),
-                              "skew_gt_deg": _stats([d["skew_gt_deg"] for d in docs])},
+                              "skew_gt_deg": _stats([d["skew_gt_deg"] for d in docs]),
+                              # share of documents that come out upright (k = 0 quarter turns left)
+                              "upright_frac": _upright(docs)},
             "ocr_cer": {st: _stats([d["cer"][st] for d in docs if st in d.get("cer", {})])
                         for st in sorted({k for d in docs for k in d.get("cer", {})})},
             "ci95": bootstrap(records, seed),
@@ -289,6 +299,10 @@ def to_markdown(run: dict) -> str:
                            ("skew_gt_deg", "residual skew from GT (deg)")):
             st = rc[key]
             L.append(f"| {label} | {st['n']} | {_f(st.get('median'))} | {_f(st.get('p90'))} |")
+        up = rc.get("upright_frac") or {}
+        if up.get("all") is not None:
+            per = ", ".join(f"{k} {_f(v)}" for k, v in up.items() if k not in ("all", "n"))
+            L += ["", f"Upright after rectification (no quarter turn left): {_f(up['all'])} of {up['n']} ({per})."]
     if s.get("ocr_cer"):
         order = ["bbox_crop", "rectified", "illum"] + sorted(k for k in s["ocr_cer"] if k.startswith("bin_"))
         L += ["", "## 6. OCR character error rate by stage (note / receipt documents, GT orientation)", "",

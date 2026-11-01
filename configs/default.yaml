@@ -73,6 +73,7 @@ detect:
     max_families: 6           # dominant rectangle orientations (angle mod 90) searched
     min_support: 0.6          # fraction of the quad perimeter that must lie on edges
     max_quads: 10             # Hough quads kept per edge map (best support first)
+    on_text_free: true        # also run Hough on the text-free border map (val F1 +0.004, T2 recall 0.574 -> 0.600, +0.1 s)
 
 cascade:
   mode: full                  # full | heuristic_only | heuristic_ml   (ablation switch)
@@ -106,6 +107,10 @@ cascade:
       max_model_mb: 20
   dedup_iou: 0.5              # (v1.1) accepted duplicates: IoU above this ...
   dedup_containment: 0.8      # ... or intersection / smaller area above this -> keep the higher score
+  dedup_keep_container: true  # a piece inside a larger accepted outline (IoU <= dedup_iou) loses to it
+  dedup_container_min_fit: 0.9      # ... if that outline fits a quad this well, and at least as well as
+                                     # the piece (two touching pages merged into one outline fit worse)
+  dedup_container_score_margin: 0.05 # ... and scores at least the piece's score minus this
   dl:                         # stage 3: tie-breaker, ambiguous candidates only (STRETCH)
     enabled: true             # val detection F1 0.849 -> 0.863 (95% CI +0.005..+0.024), real MIDV photos
                               # 0.539 -> 0.613; ~+0.09 s/scene. Needs torch + a one-time weight download;
@@ -215,6 +220,12 @@ rectify:
   interpolation: cubic        # nearest | linear | cubic | lanczos
   min_quad_area: 100          # px^2; smaller quads are replaced by their minAreaRect box
   min_corner_angle_deg: 10    # a flatter corner means three corners on a line (unstable homography)
+  orient:                     # automatic quarter turns (enhance/orient.py)
+    enabled: true
+    min_axis_ratio: 1.5       # turn sideways only if the column profile is this much stronger than the rows
+    min_flip_score: 0.3       # upright-axis pages are turned over only if the ascender cue is below -this
+                              # (both chosen on val with the real detector: upright 84.0% -> 88.3%;
+                              # IDs 86.8 -> 87.2, notes 83.5 -> 91.8, receipts 80.1 -> 84.9)
 
 illum:
   method: bgsub               # none | bgsub | homomorphic

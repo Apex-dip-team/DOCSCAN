@@ -583,7 +583,9 @@ def find_candidates(scene: np.ndarray, cfg) -> List[Candidate]:
             # Hough only on the thin Canny maps: the gradient map is thick and, on textured
             # desks, mostly texture (many lines, few page sides). Measured on 80 val scenes:
             # adding it gives T1 recall 0.72 -> 0.80 but 2.4x the time (max 2.7 s > budget)
-            if d.use_hough_fallback and i < 2 and len(cs) < int(d.hough.run_if_fewer_than):
+            # (detect.hough.on_text_free: also the text-free border map, index 3, thin like Canny)
+            on_tf = bool(getattr(d.hough, "on_text_free", False)) and d.text_free.enabled and i == 3
+            if d.use_hough_fallback and (i < 2 or on_tf) and len(cs) < int(d.hough.run_if_fewer_than):
                 cands += hough_candidates(m, cfg)
         cands = nms_candidates(cands, float(d.nms_iou))
         if len(regions) > 1:  # completed covered pages: NMS among themselves, then drop exact repeats

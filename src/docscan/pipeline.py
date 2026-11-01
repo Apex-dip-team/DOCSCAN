@@ -31,6 +31,7 @@ import numpy as np
 from .detect.api import classify_candidates, detect_all
 from .enhance.binarize import binarize_all
 from .enhance.illumination import correct_illumination
+from .enhance.orient import estimate_upright_k, rotate_enhanced, rotate_rectified
 from .enhance.rectify import rectify
 from .geometry import scale_quad
 from .io_utils import ensure_dir, read_image, write_image, write_json
@@ -131,6 +132,12 @@ def process_scene(scene_path, cfg, out_dir, detections_override=None, *,
         t = time.perf_counter()
         enh = correct_illumination(rect, cfg)
         tt["illum"] = time.perf_counter() - t
+
+        if cfg.rectify.orient.enabled:  # turn the page upright (the detector can't know which side is up)
+            t = time.perf_counter()
+            k = estimate_upright_k(enh.gray, cfg)
+            rect, enh = rotate_rectified(rect, k), rotate_enhanced(enh, k)
+            tt["orient"] = time.perf_counter() - t
 
         t = time.perf_counter()
         bins = binarize_all(enh, cfg)
