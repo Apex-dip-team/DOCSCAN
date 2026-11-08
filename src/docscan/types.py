@@ -158,7 +158,7 @@ class SceneAnnotation:
 
 
 # ----------------------------------------------------------------------------
-# (De)serialisation helpers -- both agents MUST use these, never hand-roll JSON.
+# (De)serialisation helpers -- both members MUST use these, never hand-roll JSON.
 # ----------------------------------------------------------------------------
 def _quad_to_list(q: np.ndarray) -> List[List[float]]:
     return [[float(x), float(y)] for x, y in np.asarray(q, dtype=np.float32).reshape(4, 2)]
