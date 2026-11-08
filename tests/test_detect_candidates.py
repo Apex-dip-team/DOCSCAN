@@ -7,7 +7,7 @@ from docscan.config import load_config
 from docscan.data.annotations import list_annotations, load_annotation
 from docscan.data.fixtures import make_fixtures
 from docscan.detect.api import find_candidates
-from docscan.detect.candidates import cluster_lines, hough_candidates, nms_candidates
+from docscan.detect.candidates import cluster_lines, hough_candidates, nms_candidates, paper_faces
 from docscan.geometry import match_quads, order_quad
 from docscan.io_utils import get_rng, read_image
 from docscan.types import Candidate, Detection
@@ -61,6 +61,8 @@ def test_coordinates_are_full_resolution(cfg, fixture_root):
 
 @pytest.mark.parametrize("img", [
     np.full((600, 800, 3), 128, np.uint8),
+    np.full((600, 800, 3), 255, np.uint8),  # blank white and light grey: the whole frame is "paper"
+    np.full((600, 800, 3), 200, np.uint8),
     get_rng(0).integers(0, 256, (600, 800, 3)).astype(np.uint8),
     np.zeros((1, 1, 3), np.uint8),
     np.zeros((600, 800), np.uint8),
@@ -70,6 +72,14 @@ def test_no_crash_on_odd_images(cfg, img):
     assert isinstance(out, list)
     if img.size <= 3 or img.std() == 0:
         assert out == []
+
+
+def test_paper_faces_when_the_whole_frame_is_paper(cfg):
+    # no border or background pixel at all: this used to hang (distance transform is FLT_MAX
+    # everywhere, the downscale turns it into inf/NaN and h_maxima never finishes)
+    paper = np.full((240, 320), 255, np.uint8)
+    out = paper_faces(paper, np.zeros_like(paper), cfg)
+    assert out.shape == paper.shape and not out.any()
 
 
 def test_runtime_full_size_scene(cfg, fixture_root):

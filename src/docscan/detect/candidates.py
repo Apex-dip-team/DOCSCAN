@@ -114,6 +114,8 @@ def paper_faces(paper: np.ndarray, borders: np.ndarray, cfg) -> np.ndarray:
 
     region = ndi.binary_fill_holes(paper > 0)
     free = region & (cv2.dilate(borders, np.ones((3, 3), np.uint8)) == 0)
+    if free.all():  # blank / overexposed frame: no border or background pixel to measure from, so the
+        return np.zeros_like(paper)  # distance would be FLT_MAX everywhere and h_maxima below never ends
     dist = cv2.distanceTransform(free.astype(np.uint8), cv2.DIST_L2, 5)
     if dist.max() <= 0:
         return np.zeros_like(paper)
