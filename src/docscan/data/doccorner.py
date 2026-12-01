@@ -131,7 +131,11 @@ def render_targets_quad(corners_frac: np.ndarray, w: int, h: int, border_px: int
 # ("midv500"), not the card type or the clip, so frames of our MIDV test types and of the CA/CS
 # clutter setups (the real test photos) cannot be told apart. MIDV enters training only through
 # midv.py's own export, which knows the types and setups.
-ALWAYS_EXCLUDED = ("midv",)
+# Two Roboflow ID sets re-share MIDV-500 clutter frames: a thumbnail check against the CA/CS frames of
+# our val + test card types (2026-12-01) found 167 matches, nearly all exact copies in id_detections,
+# and id_card_skew holds the same frames warped / re-contrasted (0.84-0.89, below any safe per-photo
+# threshold). Both sources are therefore left out whole, like MIDV itself.
+ALWAYS_EXCLUDED = ("midv", "id_detections", "id_card_skew")
 # Left out by default (export_scenes(exclude_extra=())) to include them): the synthetic scenes treat
 # books as distractors, and DocCorner labels an open book sometimes as one page, sometimes as the
 # whole spread.

@@ -72,6 +72,20 @@ def test_export_layout_exclusions_and_labels(tmp_path):
     assert 0.55 < vis < 0.70   # 0.5 of the 0.8-wide quad is inside: 0.625
 
 
+def test_reshared_midv_sources_are_always_dropped(tmp_path):
+    """id_detections / id_card_skew re-share MIDV clutter frames (the real test desk): never exported,
+    not even with exclude_extra=()."""
+    parts = tmp_path / "dc" / "train_parts"
+    parts.mkdir(parents=True)
+    src = ["id_detections", "id_card_skew", "idcard_jj"]
+    np.savez(parts / "data-00000.npz", jpg=np.array([_photo(quad=PAGE) for _ in src], dtype=object),
+             corners=np.stack([PAGE] * len(src)), source=np.array(src))
+    out = export_scenes(tmp_path / "dc", "train", tmp_path / "split", exclude_extra=())
+    kept = [load_annotation(p).objects[0].source.split("/")[1] for p in list_annotations(out)]
+    assert kept == ["idcard_jj"]
+    assert read_json(out / "manifest.json")["dropped"]["excluded_source"] == 2
+
+
 def test_export_books_on_request_subset_and_resume(tmp_path):
     root, rows = _fake_converted(tmp_path / "dc")
     out = export_scenes(root, "train", tmp_path / "all", exclude_extra=())
