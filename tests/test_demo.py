@@ -10,6 +10,7 @@ import pytest
 from docscan.data.annotations import load_annotation
 from docscan.data.fixtures import make_fixtures
 from docscan.demo import make_server
+from docscan.geometry import match_quads
 
 
 @pytest.fixture(scope="module")
@@ -50,8 +51,14 @@ def test_auto_scan_returns_outlines_and_every_stage(server, fixture):
     doc = out["docs"][0]
     assert set(doc["images"]) == {"rectified", "gray"} | {f"bin_{m}" for m in out["binarize_methods"]}
     # quads come back in the photo's own pixels, so the page can draw them on the preview
-    assert all(0 <= x <= out["photo"]["w"] * 1.1 and 0 <= y <= out["photo"]["h"] * 1.1
+    # (rebuilt corners can land a little outside the frame: validate_detections allows < 10%)
+    w, h = out["photo"]["w"], out["photo"]["h"]
+    assert all(-0.1 * w <= x <= 1.1 * w and -0.1 * h <= y <= 1.1 * h
                for d in out["detections"] for x, y in d["quad"])
+    # ... and they are the right pages: a scale or offset slip would still pass the bounds check
+    docs = [o.quad for o in ann.objects if o.kind == "document"]
+    found = [np.asarray(d["quad"], np.float32) for d in out["docs"]]
+    assert len(found) == len(docs) and len(match_quads(found, docs, 0.8)) == len(docs)
 
 
 def test_hand_marked_corners_run_the_back_half(server, fixture):

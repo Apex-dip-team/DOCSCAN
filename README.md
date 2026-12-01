@@ -56,6 +56,15 @@ python -m docscan.detect.train_cascade --dl-head --train data/synth/train --trai
 # pages cut by the photo edge: an evaluation split cropped from val
 python -m docscan.data.crop_split --src data/synth/val --out data/synth/val_clip
 
+# DocCornerDataset (real photos, one labelled document each; needs pyarrow): download + shrink (~11 GB fetched,
+# resumable), then export as split folders. MIDV frames are ALWAYS left out (their card type / clip is unknown,
+# so they could be our MIDV test photos). DocCorner's val/test repeat many TRAIN photos: export them with
+# --dedupe-against train, or they are not held out once DocCorner train is used.
+python -m docscan.data.doccorner --out data/raw/doccorner
+python -m docscan.data.doccorner --splits train --export data/real/doccorner_train      # extra --train split
+python -m docscan.data.doccorner --splits test --export data/real/doccorner_test_clean --dedupe-against train
+python -m docscan.data.doccorner --splits val --export data/real/doccorner_val_clean --dedupe-against train
+
 # MIDV-500 (real ID documents): download, then export real test photos
 python -m docscan.data.midv --download data/raw/midv500
 python -m docscan.data.midv --export-real --out data/midv_real/test

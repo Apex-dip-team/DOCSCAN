@@ -2,7 +2,13 @@
 docscan.detect.train_docseg -- train the learned document maps (detect/docseg.py).
 
     python -m docscan.detect.train_docseg --train data/synth/train [--train data/synth/train_extra] \
-        --val data/synth/val [--epochs 20] [--out models/docseg.pt]
+        --val data/synth/val [--epochs 20] [--out models/docseg.pt] \
+        [--real data/raw/doccorner --real-per-epoch 8000]
+
+--real mixes real photos (DocCornerDataset, see data/doccorner.py) into every epoch: a fresh random
+subset of --real-per-epoch photos each time, MIDV-500 photos left out (they are our real test set).
+Real val photos (--real-val photos, same exclusion) are scored too, and the kept epoch is the one
+with the best synthetic + real score.
 
 Scenes and their targets are cached once at CACHE_SIDE (long side) in data/cache/, then every
 epoch draws random crops (close-up framing), flips, quarter turns and photometric jitter (colour,
@@ -15,6 +21,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import logging
+import shutil
 import time
 from pathlib import Path
 from typing import List, Tuple
@@ -23,6 +30,7 @@ import cv2
 import numpy as np
 
 from ..config import load_config, resolve_path
+from ..data.doccorner import load_split, render_targets_quad
 from ..data.annotations import list_annotations, load_annotation
 from ..io_utils import read_image
 from .docseg import MODEL_VERSION, _build_net, input_size, render_targets, to_tensor
@@ -54,8 +62,33 @@ def _load_split(root: Path, cache_dir: Path) -> Tuple[np.ndarray, np.ndarray]:
         if i % 500 == 0:
             log.info("%s: cached %d/%d (%.0fs)", root.name, i, len(files), time.time() - t)
     cache_dir.mkdir(parents=True, exist_ok=True)
-    np.savez(cache, x=xs, y=ys)
+    if shutil.disk_usage(cache_dir).free > 2 * (xs.nbytes + ys.nbytes) + 2**30:
+        np.savez(cache, x=xs, y=ys)
+    else:
+        log.info("%s: not cached on disk (too little free space)", root.name)
     return xs, ys
+
+
+def _real_frame(jpg: bytes, corners: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """One real photo + its targets as a landscape CACHE_SIDE frame (portrait photos turned a
+    quarter; the targets are drawn at full size first so they turn with the photo)."""
+    img = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
+    h, w = img.shape[:2]
+    inter, border = render_targets_quad(corners, w, h, border_px=max(1, round(2 * max(w, h) / CACHE_SIDE)))
+    tgt = np.dstack([inter, border])
+    if h > w:
+        img, tgt = np.rot90(img), np.rot90(tgt)
+    ow, oh = CACHE_SIDE, CACHE_SIDE * 3 // 4
+    img = cv2.resize(np.ascontiguousarray(img), (ow, oh), interpolation=cv2.INTER_AREA)
+    tgt = cv2.resize(np.ascontiguousarray(tgt), (ow, oh), interpolation=cv2.INTER_NEAREST)
+    return img, tgt
+
+
+def _load_real(root: Path, split: str, exclude=("midv",)):
+    """jpg bytes + corners of a converted DocCornerDataset split, without the excluded sources."""
+    jpg, corners, source = load_split(root, split)
+    keep = [i for i, s in enumerate(source) if not any(str(s).lower().startswith(e) for e in exclude)]
+    return [jpg[i] for i in keep], corners[keep]
 
 
 def _augment(rng: np.random.Generator, img: np.ndarray, tgt: np.ndarray, out_wh: Tuple[int, int]):
@@ -118,7 +151,8 @@ def evaluate(net, xs: np.ndarray, ys: np.ndarray, side: int, bs: int = 32) -> di
 
 
 def train(train_roots, val_root, out, cfg, epochs: int = 20, bs: int = 24, lr: float = 2e-3,
-          seed: int = 0, threads: int = 0, init=None) -> dict:
+          seed: int = 0, threads: int = 0, init=None, real=None, real_per_epoch: int = 8000,
+          real_val: int = 800) -> dict:
     import torch
     import torch.nn.functional as F
     if threads:
@@ -131,6 +165,20 @@ def train(train_roots, val_root, out, cfg, epochs: int = 20, bs: int = 24, lr: f
     vx, vy = _load_split(Path(val_root), cache)
     side = int(cfg.detect.learned.input_side)
     log.info("train %d scenes, val %d, input side %d", len(xs), len(vx), side)
+    rj, rc, rvx, rvy = [], None, None, None
+    if real is not None:
+        rj, rc = _load_real(Path(real), "train")
+        vj, vc = _load_real(Path(real), "val")
+        pick = np.random.default_rng(1).choice(len(vj), min(real_val, len(vj)), replace=False)
+        fr = [_real_frame(vj[i], vc[i]) for i in pick]
+        rvx, rvy = np.stack([f[0] for f in fr]), np.stack([f[1] for f in fr])
+        real_per_epoch = min(real_per_epoch, len(rj))
+        log.info("real photos: %d train (%d per epoch), %d val", len(rj), real_per_epoch, len(rvx))
+
+    def sample(i: int):  # i < len(xs): synthetic scene, else real photo i - len(xs)
+        if i < len(xs):
+            return xs[i], ys[i]
+        return _real_frame(rj[i - len(xs)], rc[i - len(xs)])
     border_pos = float(ys[..., 1].mean())
     pos_w = torch.tensor([1.0, min(20.0, (1 - border_pos) / max(border_pos, 1e-6) / 4)]).view(1, 2, 1, 1)
 
@@ -138,17 +186,22 @@ def train(train_roots, val_root, out, cfg, epochs: int = 20, bs: int = 24, lr: f
     if init is not None:  # fine-tune from an earlier model (e.g. step 1's) instead of ImageNet
         net.load_state_dict(torch.load(init, map_location="cpu", weights_only=False)["state_dict"])
     opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=1e-4)
-    steps = epochs * (len(xs) // bs)
+    n_ep = len(xs) + (real_per_epoch if rj else 0)
+    steps = epochs * (n_ep // bs)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=steps, pct_start=0.1)
     best, hist = -1.0, []
     for ep in range(epochs):
         net.train()
         t0, tot = time.time(), 0.0
-        for b in _batches(rng, len(xs), bs):
+        pool = np.arange(len(xs))
+        if rj:
+            pool = np.concatenate([pool, len(xs) + rng.choice(len(rj), real_per_epoch, replace=False)])
+        for bi in _batches(rng, len(pool), bs):
+            b = pool[bi]
             portrait = rng.random() < 0.3  # phone photos are often portrait
             h, w = xs.shape[1:3]
             iw, ih = input_size(w, h, side)
-            pairs = [_augment(rng, xs[i], ys[i], (iw, ih)) for i in b]
+            pairs = [_augment(rng, *sample(int(i)), (iw, ih)) for i in b]
             xb = np.stack([p[0] for p in pairs])
             yb = np.stack([p[1] for p in pairs]).astype(np.float32)
             if portrait:
@@ -166,18 +219,27 @@ def train(train_roots, val_root, out, cfg, epochs: int = 20, bs: int = 24, lr: f
             sched.step()
             tot += float(loss)
         m = evaluate(net, vx, vy, side)
-        m.update(epoch=ep + 1, loss=tot / max(1, len(xs) // bs), secs=time.time() - t0)
+        if rvx is not None:
+            m.update({f"real_{k}": v for k, v in evaluate(net, rvx, rvy, side).items()})
+        m.update(epoch=ep + 1, loss=tot / max(1, n_ep // bs), secs=time.time() - t0)
         hist.append(m)
         log.info("epoch %d  loss %.4f  val interior IoU %.3f  border F1 %.3f (P %.3f R %.3f)  %.0fs",
                  ep + 1, m["loss"], m["interior_iou"], m["border_f1"], m["border_p"], m["border_r"], m["secs"])
-        score = m["interior_iou"] + m["border_f1"]
+        if rvx is not None:
+            log.info("         real val interior IoU %.3f  border F1 %.3f (P %.3f R %.3f)",
+                     m["real_interior_iou"], m["real_border_f1"], m["real_border_p"], m["real_border_r"])
+        score = _score(m)
         if score > best:
             best = score
             out = Path(out)
             out.parent.mkdir(parents=True, exist_ok=True)
             torch.save({"version": MODEL_VERSION, "state_dict": net.state_dict(), "input_side": side,
                         "epoch": ep + 1, "val": m}, out)
-    return {"history": hist, "best": max(hist, key=lambda m: m["interior_iou"] + m["border_f1"])}
+    return {"history": hist, "best": max(hist, key=_score)}
+
+
+def _score(m: dict) -> float:
+    return m["interior_iou"] + m["border_f1"] + m.get("real_interior_iou", 0) + m.get("real_border_f1", 0)
 
 
 if __name__ == "__main__":
@@ -191,12 +253,17 @@ if __name__ == "__main__":
     ap.add_argument("--threads", type=int, default=0)
     ap.add_argument("--config", default=None)
     ap.add_argument("--init", default=None, help="start from this model file instead of ImageNet weights")
+    ap.add_argument("--real", default=None, help="converted DocCornerDataset folder (data/doccorner.py)")
+    ap.add_argument("--real-per-epoch", type=int, default=8000)
+    ap.add_argument("--real-val", type=int, default=800)
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
     c = load_config(a.config)
     rep = train([resolve_path(r) for r in (a.train or ["data/synth/train"])], resolve_path(a.val),
                 resolve_path(a.out or c.detect.learned.model_path), c, a.epochs, a.bs, a.lr, threads=a.threads,
-                init=resolve_path(a.init) if a.init else None)
+                init=resolve_path(a.init) if a.init else None,
+                real=resolve_path(a.real) if a.real else None, real_per_epoch=a.real_per_epoch,
+                real_val=a.real_val)
     from ..io_utils import write_json
     write_json(resolve_path("results/train_docseg.json"), rep)
     print("best:", rep["best"])

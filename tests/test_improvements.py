@@ -125,3 +125,20 @@ def test_receipt_prior_turns_tall_side_vertical():
     blank_wide = np.full((100, 300), 230, np.uint8)  # no text: OSD has no answer
     assert _second_opinion(blank_wide, 0, True, oc) == 1
     assert _second_opinion(np.full((300, 100), 230, np.uint8), 0, True, oc) == 0
+
+
+def test_real_frame_portrait_turns_with_targets():
+    """A portrait real photo becomes a landscape frame and its targets turn with it."""
+    import cv2
+    from docscan.detect.train_docseg import CACHE_SIDE, _real_frame
+    img = np.zeros((400, 300, 3), np.uint8)
+    img[40:160, 30:270] = 255  # white page in the top part of the portrait photo
+    corners = np.array([[30, 40], [270, 40], [270, 160], [30, 160]], np.float32) / [300, 400]
+    ok, buf = cv2.imencode(".png", img)
+    x, y = _real_frame(buf.tobytes(), corners)
+    assert x.shape == (CACHE_SIDE * 3 // 4, CACHE_SIDE, 3) and y.shape[:2] == x.shape[:2]
+    page = x[..., 0] > 128
+    inter = y[..., 0] > 0
+    assert (page & inter).sum() / (page | inter).sum() > 0.9
+    neg = _real_frame(buf.tobytes(), np.full((4, 2), np.nan, np.float32))[1]
+    assert neg.sum() == 0

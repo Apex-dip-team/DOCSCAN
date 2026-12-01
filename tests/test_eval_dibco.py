@@ -49,7 +49,6 @@ def test_tune_then_table(fake_dibco):
 
     held = list_dibco(fake_dibco, [2016])
     rows = dx.table(held, CFG, res["best"], workers=1)
-    # 2 images x 3 illums x 2 (clean/degraded) x (otsu + 3 methods x 2 param sets)
     # images x illum x condition (clean, degraded, faded) x (5 default methods + 4 tuned; otsu has no params)
     assert len(rows) == 2 * 3 * 3 * 9
     assert {r["year"] for r in rows} == {2016}                    # held-out years only
