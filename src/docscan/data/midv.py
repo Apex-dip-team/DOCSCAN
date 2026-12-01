@@ -10,6 +10,7 @@ CLI:
     python -m docscan.data.midv --download data/raw/midv500
     python -m docscan.data.midv --export-real --out data/midv_real/test
     python -m docscan.data.midv --export-real --split val --out data/midv_real/val   # dev set
+    python -m docscan.data.midv --export-real --split train --out data/midv_real/train  # training photos
 
 Expected layout (one folder per document type, e.g. after unzipping `01_alb_id.zip`):
 
@@ -205,6 +206,13 @@ def rectified_template(midv_doc: MidvDoc, rng: Optional[np.random.Generator] = N
 
 
 REAL_CLIPS = ("CS", "CA")  # the two "clutter" clips per document type (Samsung, Apple)
+# Real photos for TRAINING: table, keyboard and hand clips only. The clutter clips (CS/CA) are the
+# desk and props of the real val/test photos, so training on them (even for other document types)
+# would teach the classifier that desk and inflate the real-photo scores. The "partial" clips (PS/PA)
+# are left out too: checked by eye (2026-12-01), most PS and several PA clips were filmed on that
+# same cluttered desk or with its props (sticky flags, highlighter, scissors, the printed page).
+TRAIN_CLIPS = ("TS", "TA", "KS", "KA", "HS", "HA")
+_DESK_CLIPS = REAL_CLIPS + ("PS", "PA")  # never in a training export
 
 
 def _visible_in_frame(q: np.ndarray, w: int, h: int) -> float:
@@ -218,7 +226,7 @@ def _visible_in_frame(q: np.ndarray, w: int, h: int) -> float:
 
 
 def export_midv_real(raw_root, out_root, every_nth: int = 3, *, cfg=None,
-                     clips: Sequence[str] = REAL_CLIPS, max_side: int = 2000,
+                     clips: Optional[Sequence[str]] = None, max_side: int = 2000,
                      jpeg_quality: int = 95, split: str = "test") -> Path:
     """A1.7: real cluttered photos of the TEST-split document types (no leakage into training),
     written in the standard split layout (scenes/, annotations/, templates/, manifest.json), so the
@@ -228,15 +236,24 @@ def export_midv_real(raw_root, out_root, every_nth: int = 3, *, cfg=None,
     (quads too). Other paper visible in a frame is unlabelled, so it counts as a false positive.
     Resumable: finished frames are skipped.
     split="val": the same for the val-split types, a real-photo DEV set for tuning (the test
-    photos stay untouched)."""
+    photos stay untouched).
+    split="train": real photos of the TRAIN-split types for training the classifier (one more
+    `--train` folder). Only TRAIN_CLIPS by default; clutter clips are refused (see TRAIN_CLIPS).
+    clips: None = REAL_CLIPS for val/test, TRAIN_CLIPS for train."""
     from ..config import load_config
     from ..io_utils import ensure_dir, write_json
     from ..types import CONTRACT_VERSION, SceneAnnotation, SceneObject, annotation_to_dict
 
     cfg = cfg or load_config()
     s = cfg.synth
-    if split not in ("val", "test"):
-        raise ValueError(f"split must be val|test (train types are seen in training), got {split!r}")
+    if split not in ("train", "val", "test"):
+        raise ValueError(f"split must be train|val|test, got {split!r}")
+    if clips is None:
+        clips = TRAIN_CLIPS if split == "train" else REAL_CLIPS
+    clutter = sorted(set(clips) & set(_DESK_CLIPS))
+    if split == "train" and clutter:
+        raise ValueError(f"clips {clutter} (clutter / partial) share the desk of the real val/test photos: "
+                         "not allowed in a training export")
     docs = split_midv(index_midv(raw_root), tuple(s.split_fracs), int(s.split_seed))[split]
     if not docs:
         raise FileNotFoundError(f"no {split}-split MIDV document types under {raw_root}")
@@ -353,8 +370,9 @@ if __name__ == "__main__":
     ap.add_argument("--raw-root", default="data/raw/midv500")
     ap.add_argument("--out", default="data/midv_real/test")
     ap.add_argument("--every-nth", type=int, default=3)
-    ap.add_argument("--split", default="test", choices=("val", "test"),
-                    help="document types to export (val = real-photo dev set for tuning)")
+    ap.add_argument("--split", default="test", choices=("train", "val", "test"),
+                    help="document types to export (val = real-photo dev set for tuning, "
+                         "train = real training photos: table, keyboard and hand clips only)")
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     if a.download:

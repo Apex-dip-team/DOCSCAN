@@ -73,6 +73,10 @@ python -m docscan.data.doccorner --splits val --export data/real/doccorner_val_c
 # MIDV-500 (real ID documents): download, then export real test photos
 python -m docscan.data.midv --download data/raw/midv500
 python -m docscan.data.midv --export-real --out data/midv_real/test
+python -m docscan.data.midv --export-real --split val --out data/midv_real/val      # real dev set
+# real training photos of the train card types (table / keyboard / hand only: the clutter and
+# partial clips share the desk of the test photos), one more --train split
+python -m docscan.data.midv --export-real --split train --out data/midv_real/train
 ```
 
 Datasets go in `data/raw/` (`midv500/`, `dtd/`). Without them the generator still works, using
