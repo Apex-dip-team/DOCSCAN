@@ -20,14 +20,33 @@ import numpy as np
 
 from ..geometry import order_quad, quad_area, quad_iou
 from ..types import Candidate, Detection
+from .features import FEATURE_NAMES
 from . import classifier, dl_tiebreak
-from .features import FEATURE_NAMES, extract_features
+from .features import extract_features, scene_context, feature_names
 from .candidates import refine_quad
 from .heuristics import heuristic_stage
 
 log = logging.getLogger("docscan.detect.cascade")
 
 MODES = ("full", "heuristic_only", "heuristic_ml")
+
+
+_PARTNER: dict = {}
+
+
+def _partner_model(cfg):
+    """The classical partner of cascade.combine (its own feature list: a prefix of the full one)."""
+    import joblib
+    from ..config import resolve_path
+    path = resolve_path(cfg.cascade.combine.model_path)
+    if str(path) not in _PARTNER:
+        _PARTNER[str(path)] = joblib.load(path) if path.exists() else None
+    return _PARTNER[str(path)]
+
+
+def _intersection_area(a: np.ndarray, b: np.ndarray) -> float:
+    inter, _ = cv2.intersectConvexConvex(np.ascontiguousarray(a, np.float32), np.ascontiguousarray(b, np.float32))
+    return float(inter)
 
 
 def is_duplicate(a: np.ndarray, b: np.ndarray, cfg) -> bool:
@@ -37,8 +56,7 @@ def is_duplicate(a: np.ndarray, b: np.ndarray, cfg) -> bool:
     small = min(quad_area(a), quad_area(b))
     if small <= 1e-6:
         return False
-    inter, _ = cv2.intersectConvexConvex(np.ascontiguousarray(a, np.float32), np.ascontiguousarray(b, np.float32))
-    return float(inter) / small > float(cfg.cascade.dedup_containment)
+    return _intersection_area(a, b) / small > float(cfg.cascade.dedup_containment)
 
 
 def _is_piece_of(piece: Detection, container: Detection, cfg) -> bool:
@@ -46,14 +64,14 @@ def _is_piece_of(piece: Detection, container: Detection, cfg) -> bool:
     dedup_containment) without being a near-copy of it (IoU <= dedup_iou), and the container is a
     clean quadrilateral (fitting at least as well as the piece) that scores about as high."""
     c = cfg.cascade
-    if container.quad_fit < max(float(c.dedup_container_min_fit), piece.quad_fit) or             container.score < piece.score - float(c.dedup_container_score_margin):
+    if (container.quad_fit < max(float(c.dedup_container_min_fit), piece.quad_fit)
+            or container.score < piece.score - float(c.dedup_container_score_margin)):
         return False
     small, big = piece.quad, container.quad
     a_s, a_b = quad_area(small), quad_area(big)
-    if a_s <= 1e-6 or a_b <= a_s or quad_iou(small, big) > float(cfg.cascade.dedup_iou):
+    if a_s <= 1e-6 or a_b <= a_s or quad_iou(small, big) > float(c.dedup_iou):
         return False
-    inter, _ = cv2.intersectConvexConvex(np.ascontiguousarray(small, np.float32), np.ascontiguousarray(big, np.float32))
-    return float(inter) / a_s > float(cfg.cascade.dedup_containment)
+    return _intersection_area(small, big) / a_s > float(c.dedup_containment)
 
 
 def decide(cands: Sequence[Candidate], feats: np.ndarray, cfg, model: Optional[dict],
@@ -65,7 +83,7 @@ def decide(cands: Sequence[Candidate], feats: np.ndarray, cfg, model: Optional[d
     mode = c.mode if c.mode in MODES else "full"
     if mode != c.mode:
         log.warning("unknown cascade.mode %r: using 'full'", c.mode)
-    feats = np.asarray(feats, np.float32).reshape(len(cands), len(FEATURE_NAMES))
+    feats = np.asarray(feats, np.float32).reshape(len(cands), -1)
     use_ml = mode != "heuristic_only" and model is not None
 
     reasons = [heuristic_stage(f, cd, cfg) for f, cd in zip(feats, cands)]
@@ -73,6 +91,14 @@ def decide(cands: Sequence[Candidate], feats: np.ndarray, cfg, model: Optional[d
     p = np.zeros(len(cands))
     if use_ml and survivors:
         p[survivors] = classifier.predict_proba_batch(model, feats[survivors])
+        cb = getattr(c, "combine", None)
+        if cb is not None and bool(cb.enabled):
+            # experiment: a second, classical-feature classifier next to the network-aware one
+            partner = _partner_model(cfg)
+            if partner is not None:
+                n = len(partner["feature_names"])
+                q = classifier.predict_proba_batch(partner, feats[survivors][:, :n])
+                p[survivors] = np.maximum(p[survivors], q) if cb.rule == "max" else 0.5 * (p[survivors] + q)
     ambiguous = [i for i in survivors if c.ml.reject_lo < p[i] < c.ml.accept_hi] if use_ml else []
     p_dl = {}
     if ambiguous and mode == "full" and c.dl.enabled and dl_fn is not None:
@@ -134,6 +160,141 @@ def decide(cands: Sequence[Candidate], feats: np.ndarray, cfg, model: Optional[d
     return dets
 
 
+# ----------------------------------------------------------------------------
+# P4: pieces of one document -> the whole document
+# ----------------------------------------------------------------------------
+def _dominant_angle(q: np.ndarray) -> float:
+    """Orientation of a quad's sides, modulo 90 degrees (length-weighted circular mean)."""
+    d = np.roll(q, -1, axis=0) - q
+    ang = np.arctan2(d[:, 1], d[:, 0]) * 4.0  # x4: period 90 deg -> 360
+    L = np.hypot(d[:, 0], d[:, 1])
+    return float(np.degrees(np.arctan2((L * np.sin(ang)).sum(), (L * np.cos(ang)).sum())) / 4.0)
+
+
+def _angle_diff90(a: float, b: float) -> float:
+    d = abs(a - b) % 90.0
+    return min(d, 90.0 - d)
+
+
+def _gap(a: np.ndarray, b: np.ndarray) -> float:
+    """0 if two convex quads intersect, else the smallest corner-to-polygon distance."""
+    if _intersection_area(a, b) > 0:
+        return 0.0
+    ca, cb = a.reshape(-1, 1, 2).astype(np.float32), b.reshape(-1, 1, 2).astype(np.float32)
+    return float(min(min(-cv2.pointPolygonTest(cb, (float(x), float(y)), True) for x, y in a),
+                     min(-cv2.pointPolygonTest(ca, (float(x), float(y)), True) for x, y in b)))
+
+
+def _union_quad(a: np.ndarray, b: np.ndarray) -> Optional[tuple]:
+    """(quad, fit) for the union of two quads: the hull reduced to 4 corners; fit = union area /
+    quad area. None if the hull is not close to a quadrilateral."""
+    hull = cv2.convexHull(np.concatenate([a, b]).reshape(-1, 1, 2).astype(np.float32))
+    peri = cv2.arcLength(hull, True)
+    for eps in (0.01, 0.02, 0.04):
+        ap = cv2.approxPolyDP(hull, eps * peri, True)
+        if len(ap) == 4 and cv2.isContourConvex(ap):
+            q = order_quad(ap.reshape(4, 2))
+            union = quad_area(a) + quad_area(b) - _intersection_area(a, b)
+            return q, float(np.clip(union / max(quad_area(q), 1e-6), 0, 1))
+    return None
+
+
+def merge_pieces(scene: np.ndarray, dets: List[Detection], cfg, model, ctx=None) -> List[Detection]:
+    """P4. Two ways a document comes out in pieces, both repaired here:
+    (a) two ACCEPTED detections that lie on one plane (touching or overlapping, sides parallel)
+        and whose union is close to one quadrilateral (a notice detected as top half + bottom
+        half): the union is proposed, judged by the same cascade (features + stage 2), and
+        replaces the pieces if accepted;
+    (b) a REJECTED detection that contains an accepted one, is a clean quad, scored at least
+        merge.container_min_score, and has a stronger outline in the image (ring contrast) than
+        the piece: it is the whole card of which only a part was accepted, and replaces it.
+    (c) an accepted detection that is a poor quad (it mostly encloses empty space: a wedge built
+        from an edge chain) lying largely on a clean accepted document is dropped. A page partly
+        covered by another still fills its own quad, and a receipt lying on a page fills its quad
+        completely, so neither is affected (measured on real photos: wedges fit 0.02-0.27, pieces 0.72).
+    """
+    from .features import FEATURE_NAMES as _FN
+    mc = cfg.cascade.merge
+    ring_i = _FN.index("ring_contrast")
+    # (c) spurious pieces on a clean document
+    clean = [d for d in dets if d.accepted and d.quad_fit >= float(mc.clean_min_fit)]
+    for d in [d for d in dets if d.accepted and d.quad_fit < float(mc.piece_max_fit)]:
+        ad = max(quad_area(d.quad), 1e-6)
+        for k in clean:
+            if k is d or quad_area(k.quad) <= 0:
+                continue
+            inside = _intersection_area(d.quad, k.quad) / ad
+            if (d.quad_fit < float(mc.wedge_max_fit) and inside >= float(mc.wedge_min_inside)) or \
+                    inside >= float(mc.piece_min_inside):
+                d.accepted = False
+                break
+    acc = [d for d in dets if d.accepted]
+    # (b) containers that were rejected
+    for d in list(acc):
+        best = None
+        for c in dets:
+            if c.accepted or c is d or c.features is None or d.features is None:
+                continue
+            ad, ac = quad_area(d.quad), quad_area(c.quad)
+            if not (float(mc.container_area_ratio[0]) * ad <= ac <= float(mc.container_area_ratio[1]) * ad):
+                continue
+            if _intersection_area(d.quad, c.quad) < float(mc.container_min_contain) * ad:
+                continue
+            if c.quad_fit < float(mc.container_min_fit) or c.score < float(mc.container_min_score):
+                continue
+            if c.features[ring_i] < d.features[ring_i] + float(mc.container_ring_margin):
+                continue
+            if any(k is not d and k.accepted and is_duplicate(c.quad, k.quad, cfg) for k in dets):
+                continue
+            if best is None or c.score > best.score:
+                best = c
+        if best is not None:
+            d.accepted, best.accepted = False, True
+            best.decided_by = "ml"
+    # (a) unions of accepted pieces
+    acc = [d for d in dets if d.accepted]
+    props = []
+    for i in range(len(acc)):
+        for j in range(i + 1, len(acc)):
+            a, b = acc[i], acc[j]
+            size = np.sqrt(max(quad_area(a.quad), quad_area(b.quad)))
+            if _gap(a.quad, b.quad) > float(mc.max_gap_frac) * size:
+                continue
+            if _angle_diff90(_dominant_angle(a.quad), _dominant_angle(b.quad)) > float(mc.max_angle_deg):
+                continue
+            if is_duplicate(a.quad, b.quad, cfg):
+                continue
+            u = _union_quad(a.quad, b.quad)
+            if u is None or u[1] < float(mc.min_union_fit):
+                continue
+            props.append((a, b, u[0], u[1]))
+    if not props:
+        return _renumber(dets)
+    cands = [Candidate(cand_id=k, quad=q, contour=None, source="contour", area=quad_area(q), quad_fit=fit)
+             for k, (_, _, q, fit) in enumerate(props)]
+    ctx = ctx if ctx is not None else (scene_context(scene, cfg) if len(feature_names(cfg)) > len(FEATURE_NAMES) else None)
+    feats = np.stack([extract_features(scene, cd, cfg, ctx) for cd in cands])
+    p = classifier.predict_proba_batch(model, feats)
+    used = set()
+    for (a, b, q, fit), cd, f, pk in sorted(zip(props, cands, feats, p), key=lambda t: -t[3]):
+        if id(a) in used or id(b) in used or heuristic_stage(f, cd, cfg) is not None:
+            continue
+        if pk < max(float(cfg.cascade.final_accept_thresh), min(a.score, b.score) - float(mc.score_margin)):
+            continue
+        a.accepted = b.accepted = False
+        used.update((id(a), id(b)))
+        dets.append(Detection(det_id=-1, quad=q.astype(np.float32), score=float(pk), accepted=True, decided_by="ml",
+                              source="contour", contour=None, quad_fit=fit, features=f.copy()))
+    return _renumber(dets)
+
+
+def _renumber(dets: List[Detection]) -> List[Detection]:
+    dets.sort(key=lambda d: (not d.accepted, -quad_area(d.quad)))
+    for i, d in enumerate(dets):
+        d.det_id = i
+    return dets
+
+
 def run_cascade(scene: np.ndarray, cands: Sequence[Candidate], cfg, model="auto") -> List[Detection]:
     """Features + decisions for every candidate. `model="auto"` loads (and caches) the model
     from cfg.cascade.ml.model_path; pass a model dict or None to override."""
@@ -141,7 +302,8 @@ def run_cascade(scene: np.ndarray, cands: Sequence[Candidate], cfg, model="auto"
         return []
     if model == "auto":
         model = classifier.get_model(cfg) if cfg.cascade.mode != "heuristic_only" else None
-    feats = np.stack([extract_features(scene, cd, cfg) for cd in cands])
+    ctx = scene_context(scene, cfg) if len(feature_names(cfg)) > len(FEATURE_NAMES) else None
+    feats = np.stack([extract_features(scene, cd, cfg, ctx) for cd in cands])
     dl_fn = None
     if cfg.cascade.mode == "full" and cfg.cascade.dl.enabled:
         head = dl_tiebreak.get_head(cfg)
@@ -152,6 +314,9 @@ def run_cascade(scene: np.ndarray, cands: Sequence[Candidate], cfg, model="auto"
                 thumbs = [dl_tiebreak.square_thumbnail(scene, cands[i].quad, size) for i in idx]
                 return head.predict_proba(thumbs, cfg, p_ml)
     dets = decide(cands, feats, cfg, model, dl_fn)
+    mc = getattr(cfg.cascade, "merge", None)
+    if mc is not None and bool(mc.enabled) and model is not None and sum(d.accepted for d in dets) >= 1:
+        dets = merge_pieces(scene, dets, cfg, model, ctx)
     if cfg.detect.refine.enabled and any(d.accepted for d in dets):
         # corners of ACCEPTED pages snap to the full-res edges (they come from a downscaled copy);
         # split proposals keep B's geometry: their cut side is not an image edge

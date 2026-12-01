@@ -31,7 +31,8 @@ from ..config import Config, load_config, resolve_path
 from ..geometry import is_convex_quad, quad_area, quad_bbox, quad_edge_lengths
 from ..io_utils import ensure_dir, get_rng, write_json
 from ..types import CONTRACT_VERSION, TIERS, SceneAnnotation, SceneObject, annotation_to_dict
-from .assets import BackgroundPool, dark_desk, make_distractor_rgba, render_plain_page, render_text_page
+from .assets import (BackgroundPool, dark_desk, light_desk, make_distractor_rgba, render_business_card,
+                     render_handwritten_note, render_plain_page, render_text_page)
 from .midv import MidvDoc, index_midv, rectified_template, split_midv
 
 log = logging.getLogger("docscan.data.synth")
@@ -40,7 +41,9 @@ DATASET_VERSION = "synth_v1"
 
 # width / height ranges of distractor sources (portrait; rotation makes some landscape)
 _DISTRACTOR_ASPECT = {"blank_paper": (0.68, 0.78), "folder": (0.70, 0.85), "book": (0.62, 0.80),
-                      "photo": (0.65, 0.80), "device": (0.45, 0.78)}
+                      "photo": (0.65, 0.80), "device": (0.45, 0.78), "screen": (1.25, 1.78),
+                      "plastic": (0.5, 1.0)}
+_CARD_ASPECT = (1.55, 1.85)  # business cards: width / height (85 x 55 mm = 1.55)
 
 
 # ----------------------------------------------------------------------------
@@ -256,6 +259,33 @@ def _photometric(rng: np.random.Generator, s, scene: np.ndarray) -> np.ndarray:
     return np.clip(scene, 0, 255).astype(np.uint8)
 
 
+def _draw_stack(rng, scene: np.ndarray, label: np.ndarray, top_img: np.ndarray, quad: np.ndarray,
+                canvas_wh: Tuple[int, int]) -> None:
+    """P2: a few sheets of the same paper lying under a document, slightly shifted and turned, so
+    the page on top is white-on-white (a stack of printouts). The sheets are not annotated; their
+    pixels are marked -1 in `label` so objects below them lose that visibility."""
+    hs, ws = top_img.shape[:2]
+    paper = np.median(np.concatenate([top_img[:4].reshape(-1, 3), top_img[-4:].reshape(-1, 3)]), axis=0)
+    c = quad.mean(axis=0)
+    size = float(np.sqrt(max(quad_area(quad), 1.0)))
+    for _ in range(int(rng.integers(1, 6))):
+        a = np.deg2rad(rng.uniform(-4, 4))
+        R = np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]]) * rng.uniform(1.0, 1.04)
+        q = ((quad - c) @ R.T + c + rng.uniform(-0.05, 0.05, 2) * size).astype(np.float32)
+        if not is_convex_quad(q):
+            continue
+        sheet = np.clip(np.full((hs, ws, 3), paper * rng.uniform(0.96, 1.02)), 0, 255).astype(np.uint8)
+        res = _warp_object(sheet, None, q, canvas_wh, pad=6)
+        if res is None:
+            continue
+        x0, y0, warped, al = res
+        hh, ww = al.shape
+        roi = scene[y0:y0 + hh, x0:x0 + ww]
+        roi *= (1.0 - 0.25 * _blur_sigma(cv2.warpAffine(al, np.float32([[1, 0, 1.5], [0, 1, 1.5]]), (ww, hh)), 1.5))[..., None]
+        roi[:] = roi * (1.0 - al[..., None]) + warped * al[..., None]
+        label[y0:y0 + hh, x0:x0 + ww][al > 0.5] = -1
+
+
 # ----------------------------------------------------------------------------
 # A1.5 scene generator
 # ----------------------------------------------------------------------------
@@ -273,12 +303,14 @@ def _long_side_frac(s, kind: str, subtype: str) -> Tuple[float, float]:
 
 
 def _make_object(rng, s, pools: ScenePools, kind: str, subtype: str, canvas_long: int, closeup=None,
-                 plain_rng=None, plain_prob: float = 0.0):
+                 plain_rng=None, plain_prob: float = 0.0, hard_rng=None):
     """Source image for one object. Returns dict(img, alpha, text, source, template_rel_key, size_wh).
     `closeup`: the scene's close-up settings (cfg.synth.closeup) or None: documents are larger
     and notes are full printed pages (small margins, many lines).
     `plain_rng`/`plain_prob`: with this probability a note/receipt is replaced by a plain page
-    (render_plain_page). It only uses `plain_rng`, so `rng` is consumed exactly as before."""
+    (render_plain_page). It only uses `plain_rng`, so `rng` is consumed exactly as before.
+    `hard_rng` (P2, only when synth.handwritten_prob > 0): notes drawn as handwriting; business
+    cards always use it. Without it `rng` is consumed exactly as before."""
     tcfg = s.templates
     lo, hi = _long_side_frac(s, kind, subtype)
     if closeup is not None and kind == "document" and subtype != "id":
@@ -290,6 +322,13 @@ def _make_object(rng, s, pools: ScenePools, kind: str, subtype: str, canvas_long
     if subtype == "id":
         doc = pools.midv_docs[int(rng.integers(0, len(pools.midv_docs)))]
         img, source, tpl_key = pools.midv_template(doc), f"midv500/{doc.doc_id}", f"midv/{doc.doc_id}"
+    elif subtype == "card":
+        hr = hard_rng if hard_rng is not None else rng
+        L = int(rng.integers(tcfg.long_side[0], tcfg.long_side[1] + 1))
+        asp = hr.uniform(*_CARD_ASPECT)
+        wh = (L, int(round(L / asp))) if hr.random() < 0.85 else (int(round(L / asp)), L)  # some portrait
+        img, text = render_business_card(hr, wh)
+        source, tpl_key = "rendered_card", "own"
     elif subtype in ("note", "receipt"):
         L = int(rng.integers(tcfg.long_side[0], tcfg.long_side[1] + 1))
         asp = rng.uniform(*(tcfg.note_aspect if subtype == "note" else tcfg.receipt_aspect))
@@ -300,6 +339,10 @@ def _make_object(rng, s, pools: ScenePools, kind: str, subtype: str, canvas_long
             if subtype == "note" and plain_rng.random() < float(s.plain_page.landscape_prob):
                 wh = (L, int(round(L * asp)))
             img, text = render_plain_page(plain_rng, wh, subtype, s.plain_page)
+        if (subtype == "note" and hard_rng is not None
+                and hard_rng.random() < float(s.get("handwritten_prob", 0.0))):
+            img, text = render_handwritten_note(hard_rng, (img.shape[1], img.shape[0])), None
+            source = "handwritten"
     else:
         asp = rng.uniform(*_DISTRACTOR_ASPECT[subtype])
         # distractors are rendered near their final size (no template is stored)
@@ -355,7 +398,12 @@ def generate_scene(rng: np.random.Generator, cfg, pools: ScenePools, tier: str, 
     order = [first_doc] + order
     kinds, subtypes = [kinds[i] for i in order], [subtypes[i] for i in order]
     plain_rng = np.random.default_rng([int(seed), 0x91A1]) if plain_prob > 0 else None
-    objs = [_make_object(rng, s, pools, k, st, canvas_long, cu, plain_rng, plain_prob)
+    # P2 hard cases (handwriting, cards, paper stacks, light desks) draw from their own stream, so
+    # with all of them off a scene is exactly what it was before they existed
+    hard_on = "card" in subtypes or any(float(s.get(k, 0.0)) > 0
+                                        for k in ("handwritten_prob", "stack_prob", "light_desk_prob"))
+    hard_rng = np.random.default_rng([int(seed), 0x4A2D]) if hard_on else None
+    objs = [_make_object(rng, s, pools, k, st, canvas_long, cu, plain_rng, plain_prob, hard_rng)
             for k, st in zip(kinds, subtypes)]
 
     # 2. one camera for the whole scene (O1); desk region that the canvas sees
@@ -396,6 +444,8 @@ def generate_scene(rng: np.random.Generator, cfg, pools: ScenePools, tier: str, 
     pad_x, pad_y = int(np.ceil(desk_box[2] - desk_box[0])), int(np.ceil(desk_box[3] - desk_box[1]))
     if cu is not None and rng.random() < float(cu.dark_desk_prob):
         desk_bg = dark_desk(rng, (pad_x, pad_y))
+    elif hard_rng is not None and hard_rng.random() < float(s.get("light_desk_prob", 0.0)):
+        desk_bg = light_desk(hard_rng, (pad_x, pad_y))
     else:
         desk_bg = pools.backgrounds.sample(rng, (pad_x, pad_y))
     T = np.array([[1, 0, desk_box[0]], [0, 1, desk_box[1]], [0, 0, 1]], np.float64)
@@ -410,6 +460,8 @@ def generate_scene(rng: np.random.Generator, cfg, pools: ScenePools, tier: str, 
     full_px = np.zeros(len(objs), np.int64)
     for k in sorted(range(len(objs)), key=lambda i: z[i]):
         o = objs[k]
+        if kinds[k] == "document" and hard_rng is not None and hard_rng.random() < float(s.get("stack_prob", 0.0)):
+            _draw_stack(hard_rng, scene, label, o["img"], quads[k], (cw, ch))
         off = rng.uniform(*ds.offset_px)
         dx, dy = off * np.cos(shadow_dir), off * np.sin(shadow_dir)
         sig = rng.uniform(*ds.blur_sigma)
@@ -487,7 +539,7 @@ def _build_one(seed: int, cfg, pools: ScenePools, root: Path, closeup_prob: floa
             ensure_dir((root / rel).parent)
             cv2.imwrite(str(root / rel), img)
     if not cv2.imwrite(str(root / ann.image_path), scene, [cv2.IMWRITE_JPEG_QUALITY, quality]):
-        raise IOError(f"cannot write {root / ann.image_path}")
+        raise OSError(f"cannot write {root / ann.image_path}")
     # annotation LAST: its existence marks the scene complete (resumable builds)
     write_json(root / "annotations" / f"{sid}.json", annotation_to_dict(ann))
     return sid
@@ -508,10 +560,25 @@ def _worker_build(seed: int) -> str:
                       _WORKER["plain_prob"])
 
 
+def apply_profile(cfg, profile: Optional[str]):
+    """cfg with synth.profiles.<profile> merged over synth (P2: extra splits with hard cases)."""
+    if not profile:
+        return cfg
+    d = cfg.to_dict()
+    prof = d["synth"].get("profiles", {}).get(profile)
+    if prof is None:
+        raise ValueError(f"no synth.profiles.{profile} in the config")
+    d["synth"].update(prof)
+    return Config(d)
+
+
 def build_split(split: str, cfg, out_root, n: Optional[int] = None, *, workers: int = 1,
-                raw_root=None, progress: bool = True, closeup_prob: Optional[float] = None) -> Path:
+                raw_root=None, progress: bool = True, closeup_prob: Optional[float] = None,
+                profile: Optional[str] = None) -> Path:
     """Generate `n` scenes of `split` into `out_root` (resumable: finished scenes are skipped).
-    closeup_prob: share of close-up scenes (default cfg.synth.closeup.prob[split])."""
+    closeup_prob: share of close-up scenes (default cfg.synth.closeup.prob[split]).
+    profile: name of a synth.profiles entry merged over synth (its own seeds, subtype mix ...)."""
+    cfg = apply_profile(cfg, profile)
     s = cfg.synth
     n = int(n if n is not None else getattr(s.sizes, split))
     offset = int(getattr(s.seed_offsets, split))
@@ -547,6 +614,7 @@ def build_split(split: str, cfg, out_root, n: Optional[int] = None, *, workers: 
     write_json(root / "manifest.json", {
         "version": DATASET_VERSION, "split": split, "n_scenes": n, "seed_offset": offset,
         "config_hash": config_hash(cfg), "contract_version": CONTRACT_VERSION, "closeup_prob": closeup_prob, "plain_prob": plain_prob,
+        "profile": profile,
         "midv_doc_ids": [d.doc_id for d in pools.midv_docs],
         "background_ids": list(pools.backgrounds.ids),
     })
@@ -598,6 +666,7 @@ if __name__ == "__main__":
     ap.add_argument("--config", default=None)
     ap.add_argument("--closeup-prob", type=float, default=None,
                     help="share of close-up scenes (default synth.closeup.prob for the split)")
+    ap.add_argument("--profile", default=None, help="merge synth.profiles.<name> over synth (e.g. hard)")
     ap.add_argument("--contact-sheet", default=None, metavar="SPLIT_ROOT",
                     help="write a contact sheet of SPLIT_ROOT to --out instead of generating")
     a = ap.parse_args()
@@ -610,4 +679,4 @@ if __name__ == "__main__":
         c = load_config(a.config)
         out = a.out or (resolve_path(c.paths.data_root) / "synth" / a.split)
         print("wrote", build_split(a.split, c, out, a.n, workers=a.workers, raw_root=a.raw_root,
-                                   closeup_prob=a.closeup_prob))
+                                   closeup_prob=a.closeup_prob, profile=a.profile))

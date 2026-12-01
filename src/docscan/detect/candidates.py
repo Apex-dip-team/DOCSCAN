@@ -131,6 +131,30 @@ def paper_faces(paper: np.ndarray, borders: np.ndarray, cfg) -> np.ndarray:
     return ((lab > 0) & ~edge).astype(np.uint8) * 255
 
 
+def learned_maps(small_bgr: np.ndarray, cfg) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """(border edge map, page faces) from the learned document maps (detect/docseg.py), as uint8
+    0/255 maps at the size of `small_bgr`; None when disabled or no model is available.
+    Faces = interior minus border: pages lying on each other come apart along the predicted border."""
+    lc = getattr(cfg.detect, "learned", None)
+    if lc is None or not bool(lc.enabled):
+        return None
+    from .docseg import predict_maps
+    pm = predict_maps(small_bgr, cfg)
+    if pm is None:
+        return None
+    interior, border = pm
+    b = (border >= float(lc.border_thresh)).astype(np.uint8) * 255
+    faces = ((interior >= float(lc.interior_thresh)) & (b == 0)).astype(np.uint8) * 255
+    faces = cv2.morphologyEx(faces, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    return b, faces
+
+
+def _skeleton(m: np.ndarray) -> np.ndarray:
+    """1-px centre lines of a thick binary map (Hough on a thick band gives many parallel lines)."""
+    from skimage.morphology import skeletonize
+    return skeletonize(m > 0).astype(np.uint8) * 255
+
+
 # ----------------------------------------------------------------------------
 # contour candidates
 # ----------------------------------------------------------------------------
@@ -181,18 +205,20 @@ def _clipped_area(poly: np.ndarray, quad: np.ndarray) -> float:
     q = quad.astype(np.float64)
     if cv2.contourArea(q.astype(np.float32), oriented=True) < 0:
         q = q[::-1]
+    def inside(p, a, b) -> bool:  # p on the inner (left) side of the directed edge a -> b
+        return (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]) >= 0
+
     out = [np.asarray(v, np.float64) for v in poly]
     for i in range(4):
         a, b = q[i - 1], q[i]
-        inside = lambda p: (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]) >= 0
         src, out = out, []
         for j, cur in enumerate(src):
             prev = src[j - 1]
-            if inside(cur):
-                if not inside(prev):
+            if inside(cur, a, b):
+                if not inside(prev, a, b):
                     out.append(_line_intersection(prev, cur, a, b))
                 out.append(cur)
-            elif inside(prev):
+            elif inside(prev, a, b):
                 out.append(_line_intersection(prev, cur, a, b))
         out = [v for v in out if v is not None]
         if len(out) < 3:
@@ -241,7 +267,57 @@ def _enclosing_quads(contour: np.ndarray, max_growth: float, keep: int = 3,
     return out
 
 
-def contour_candidates(edge_map: np.ndarray, cfg, retrieval: int = cv2.RETR_LIST) -> List[Candidate]:
+def frame_completion(hull: np.ndarray, shape: Tuple[int, int], tol: float = 3.0) -> Optional[np.ndarray]:
+    """P5: quad of a page that runs out of the photo. The outline of such a page includes a stretch
+    of the image border, which is not a page side; the usual reductions use it as one and the
+    page comes out cut or tilted. Here every polygon edge lying on the frame is dropped and the
+    neighbouring page sides are extended until they meet, outside the image if need be. None if
+    the outline does not touch the frame or the rest is not a quadrilateral."""
+    h, w = shape
+    peri = cv2.arcLength(hull, True)
+    # a small absolute tolerance: the visible stub of a side next to a cut corner can be short, and a
+    # perimeter-relative epsilon merges it into the frame edge (nearly collinear pieces merge below)
+    p = cv2.approxPolyDP(hull, max(2.0, 0.004 * peri), True).reshape(-1, 2).astype(np.float64)
+    n = len(p)
+    if n < 4:
+        return None
+
+    def on_frame(a, b):
+        return any((abs(a[k] - v) <= tol and abs(b[k] - v) <= tol) for k, v in ((0, 0), (0, w - 1), (1, 0), (1, h - 1)))
+
+    frame = [on_frame(p[i], p[(i + 1) % n]) for i in range(n)]
+    if not any(frame) or all(frame):
+        return None
+    sides = [(p[i], p[(i + 1) % n]) for i in range(n) if not frame[i]]
+    # keep the page sides in order; merge consecutive nearly collinear ones
+    lines: List[Tuple[np.ndarray, np.ndarray]] = []
+    for a, b in sides:
+        if lines:
+            pa, pb = lines[-1]
+            d1, d2 = pb - pa, b - a
+            cosang = abs(float(np.dot(d1, d2))) / max(float(np.linalg.norm(d1) * np.linalg.norm(d2)), 1e-9)
+            if cosang > 0.995 and np.linalg.norm(a - pb) < 0.05 * peri:
+                lines[-1] = (pa, b)
+                continue
+        lines.append((a, b))
+    if len(lines) > 4:  # drop the shortest sides (clipped corners) until four remain
+        while len(lines) > 4:
+            k = int(np.argmin([np.linalg.norm(b - a) for a, b in lines]))
+            del lines[k]
+    if len(lines) != 4:
+        return None
+    corners = []
+    for i in range(4):
+        x = _line_intersection(lines[i - 1][0], lines[i - 1][1], lines[i][0], lines[i][1])
+        if x is None:
+            return None
+        corners.append(x)
+    q = np.asarray(corners, np.float32)
+    return q if is_convex_quad(q) else None
+
+
+def contour_candidates(edge_map: np.ndarray, cfg, retrieval: int = cv2.RETR_LIST,
+                       frame_out: Optional[List[Candidate]] = None) -> List[Candidate]:
     """Convex 4-gons from approxPolyDP (several epsilons; on the contour, then on its hull),
     plus a minAreaRect quad for large, mostly convex non-4-gons (merged / occluded pages)."""
     d = cfg.detect
@@ -250,12 +326,16 @@ def contour_candidates(edge_map: np.ndarray, cfg, retrieval: int = cv2.RETR_LIST
     contours, _ = cv2.findContours(edge_map, retrieval, cv2.CHAIN_APPROX_SIMPLE)
     out: List[Candidate] = []
     min_area, max_area = d.min_area_frac * img_area, d.max_area_frac * img_area
+    fc = getattr(d, "frame_completion", None)
+    frame_on = fc is not None and bool(fc.enabled) and frame_out is not None
+    max_growth = float(fc.max_growth) if frame_on else 0.0
+    frame_box = np.array([[0, 0], [w, 0], [w, h], [0, h]], np.float32)
     for c in contours:
         if len(c) < 4:
             continue
         # filter on the HULL area: an outline with a gap (or fused with the page's text) is traced
         # as a thin open chain whose own area is tiny, but its hull is still the page
-        x, y, bw, bh = cv2.boundingRect(c)
+        _, _, bw, bh = cv2.boundingRect(c)
         if bw * bh < min_area:
             continue
         hull = cv2.convexHull(c)
@@ -263,6 +343,16 @@ def contour_candidates(edge_map: np.ndarray, cfg, retrieval: int = cv2.RETR_LIST
         if not (min_area <= hull_area <= max_area):
             continue
         area = float(cv2.contourArea(c))
+        if frame_on:
+            fq = frame_completion(hull, (h, w))
+            if fq is not None and quad_area(fq) <= max_growth * hull_area and _quad_ok(fq, img_area, cfg):
+                # quad_fit counts only the part of the quad inside the photo
+                inside = float(cv2.intersectConvexConvex(fq, frame_box)[0])
+                # kept apart (frame_out): a completed quad fits its visible part almost perfectly, so in
+                # the NMS it would REPLACE the plain quad of the same page (measured: close-up recall
+                # 0.958 -> 0.920); it is added after the NMS and the cap, as an extra proposal
+                frame_out.append(Candidate(cand_id=-1, quad=fq, contour=c.astype(np.int32), source="contour",
+                                           area=quad_area(fq), quad_fit=float(np.clip(hull_area / max(inside, 1e-6), 0.0, 1.0))))
         quad = None
         for poly in (c, hull):
             peri = cv2.arcLength(poly, True)
@@ -572,15 +662,16 @@ def find_candidates(scene: np.ndarray, cfg) -> List[Candidate]:
         if d.text_free.enabled and d.text_free.faces:
             regions.append(paper_faces(regions[0], maps[-1], cfg))
         cands: List[Candidate] = []
-        cands += contour_candidates(regions[0], cfg, cv2.RETR_EXTERNAL)
+        framed: List[Candidate] = []  # P5 completions of pages cut by the image border
+        cands += contour_candidates(regions[0], cfg, cv2.RETR_EXTERNAL, framed)
         if len(regions) > 1:
             # a page region is a clean quad unless a missing border merged it with a neighbour;
             # the quad of a merged region is a distorted page that still overlaps it enough to
             # look like one (covered pages get their quads from hidden_corner_candidates)
-            cands += [c for c in contour_candidates(regions[1], cfg, cv2.RETR_EXTERNAL)
+            cands += [c for c in contour_candidates(regions[1], cfg, cv2.RETR_EXTERNAL, framed)
                       if c.quad_fit >= float(d.text_free.face_min_fit)]
         for i, m in enumerate(maps):
-            cs = contour_candidates(m, cfg, cv2.RETR_LIST)
+            cs = contour_candidates(m, cfg, cv2.RETR_LIST, framed)
             cands += cs
             # Hough only on the thin Canny maps: the gradient map is thick and, on textured
             # desks, mostly texture (many lines, few page sides). Measured on 80 val scenes:
@@ -589,18 +680,34 @@ def find_candidates(scene: np.ndarray, cfg) -> List[Candidate]:
             on_tf = bool(getattr(d.hough, "on_text_free", False)) and d.text_free.enabled and i == 3
             if d.use_hough_fallback and (i < 2 or on_tf) and len(cs) < int(d.hough.run_if_fewer_than):
                 cands += hough_candidates(m, cfg)
+        learned = learned_maps(small, cfg)
+        if learned is not None:
+            border_map, faces = learned
+            cands += contour_candidates(faces, cfg, cv2.RETR_EXTERNAL, framed)
+            cands += contour_candidates(border_map, cfg, cv2.RETR_LIST, framed)
+            if bool(d.learned.hough):
+                cands += hough_candidates(_skeleton(border_map), cfg)
         cands = nms_candidates(cands, float(d.nms_iou))
+        hidden: List[Candidate] = []
         if len(regions) > 1:  # completed covered pages: NMS among themselves, then drop exact repeats
-            hidden = nms_candidates(hidden_corner_candidates(regions[1], cfg), float(d.nms_iou))
+            hidden += hidden_corner_candidates(regions[1], cfg)
+        if learned is not None:
+            hidden += hidden_corner_candidates(learned[1], cfg)
+        if hidden:
+            hidden = nms_candidates(hidden, float(d.nms_iou))
             cands += [h for h in hidden if all(quad_iou(h.quad, c.quad) <= 0.9 for c in cands)]
         # cap by outline quality first, then area: an area-only cap fills up with big texture
         # quads on cluttered desks and drops small documents (ID cards)
         cands = sorted(cands, key=lambda c: (_SOURCE_RANK.get(c.source, 9), -round(c.quad_fit, 1),
                                              -c.area))[: int(d.max_candidates)]
+        if framed:  # after the cap: extra proposals, never instead of a plain quad
+            framed = nms_candidates(framed, float(d.nms_iou))[: int(d.frame_completion.max_extra)]
+            cands += [f for f in framed if all(quad_iou(f.quad, c.quad) <= 0.9 for c in cands)]
         cands = sorted(cands, key=lambda c: -c.area)
         out: List[Candidate] = []
         H, W = scene.shape[:2]
-        m = float(d.max_outside_frac)
+        fc = getattr(d, "frame_completion", None)
+        m = float(fc.max_outside_frac) if fc is not None and bool(fc.enabled) else float(d.max_outside_frac)
         for c in cands:
             q = order_quad(c.quad / np.float32(scale))
             if not (np.all(q[:, 0] >= -m * W) and np.all(q[:, 0] <= (1 + m) * W)

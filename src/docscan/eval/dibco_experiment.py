@@ -30,8 +30,8 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from ..config import Config, load_config, resolve_path
-from ..data.dibco import DibcoItem, degrade_illumination, list_dibco, load_dibco
-from ..enhance.binarize import binarize_gray, niblack_ink, sauvola_ink, tuned_ink, _to_binary
+from ..data.dibco import DibcoItem, degrade_illumination, fade_ink, list_dibco, load_dibco
+from ..enhance.binarize import binarize_gray, niblack_ink, sauvola_ink, tuned_ink, wolf_ink, _to_binary
 from ..enhance.illumination import bgsub, homomorphic
 from ..io_utils import ensure_dir, get_rng, write_json
 from .enhance_metrics import fmeasure, psnr
@@ -42,12 +42,15 @@ ILLUMS = ("none", "bgsub", "homomorphic")
 LITERATURE_DEFAULTS = {"sauvola": {"window": 25, "k": 0.2, "r": 128},     # Sauvola & Pietikainen 2000
                        "niblack": {"window": 25, "k": 0.2},               # Niblack 1986 (skimage sign)
                        "tuned": {"scale_mode": "fixed", "windows": [15, 31, 61], "k": 0.2, "r": 128,
-                                 "min_local_std": 0, "min_component_px": 6, "close_ksize": 0}}
+                                 "min_local_std": 0, "min_component_px": 6, "close_ksize": 0},
+                       "wolf": {"window": 41, "k": 0.5}}                   # Wolf & Jolion 2004
 DEGRADE_SEVERITY = 0.7
 
 # parameter grids (all windows odd). Check the tune output: a best value at the edge of its
 # range means the range should grow.
 SAUVOLA_GRID = {"window": [15, 25, 35, 51, 75, 101, 151], "k": [0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.8]}
+WOLF_GRID = {"window": [15, 25, 41, 61, 101, 151], "k": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]}
+CONDITIONS = (False, True, "faded")   # clean, uneven lighting (degraded), faded ink (P6)
 NIBLACK_GRID = {"window": [51, 101, 201, 301, 451, 701, 1001], "k": [0.2, 0.4, 0.6, 0.8, 1.0, 1.5, 2.0]}
 TUNED_GRID = {"scale_mode": ["text"],   # resolution-adaptive: DIBCO scans and our small crops differ a lot
               "window_mults": [[0.15, 0.3, 0.6], [0.2, 0.4, 0.8], [0.25, 0.5, 1], [0.35, 0.7, 1.4], [0.5, 1, 2], [1, 2, 4]],
@@ -78,7 +81,9 @@ def grid(spec: Dict[str, list]) -> List[dict]:
 def prepare(item: DibcoItem, illum: str, cfg, degrade: bool, seed: int) -> Tuple[np.ndarray, np.ndarray]:
     """(gray fed to the binarizer, ground truth) for one image under one condition."""
     gray, gt = load_dibco(item)
-    if degrade:
+    if degrade == "faded":
+        gray = fade_ink(gray, get_rng(seed + 7 + zlib.crc32(item.name.encode())))
+    elif degrade:
         # seed from the image name: every run degrades each image exactly the same way
         gray = degrade_illumination(gray, get_rng(seed + zlib.crc32(item.name.encode())), DEGRADE_SEVERITY)
     if illum == "bgsub":
@@ -96,7 +101,10 @@ def _init_worker() -> None:
     os.environ["OMP_NUM_THREADS"] = "1"
     import cv2
     from threadpoolctl import threadpool_limits
-    cv2.setNumThreads(1)
+    # 2, not 1: OpenCV 4.14's single-threaded Canny (setNumThreads 0 or 1) corrupts the heap on some
+    # image sizes (reproduced on a 99 x 128 feature thumbnail: "free(): invalid next size", the worker
+    # dies, BrokenProcessPool). Two threads take OpenCV's parallel path, which is fine.
+    cv2.setNumThreads(2)
     threadpool_limits(1)
 
 
@@ -107,7 +115,8 @@ def _tune_one(args) -> Dict[str, List[float]]:
     gray, gt = prepare(item, illum, cfg, degrade=False, seed=seed)
     r = float(cfg.binarize.sauvola.r)
     out = {"sauvola": [fmeasure(_to_binary(sauvola_ink(gray, p["window"], p["k"], r)), gt) for p in grid(SAUVOLA_GRID)],
-           "niblack": [fmeasure(_to_binary(niblack_ink(gray, p["window"], p["k"])), gt) for p in grid(NIBLACK_GRID)]}
+           "niblack": [fmeasure(_to_binary(niblack_ink(gray, p["window"], p["k"])), gt) for p in grid(NIBLACK_GRID)],
+           "wolf": [fmeasure(_to_binary(wolf_ink(gray, p["window"], p["k"])), gt) for p in grid(WOLF_GRID)]}
     base = cfg.binarize.tuned.to_dict()
     cache: dict = {}
     out["tuned"] = [fmeasure(_to_binary(tuned_ink(gray, Config({**base, **p}), cache)), gt) for p in grid(TUNED_GRID)]
@@ -127,7 +136,8 @@ def tune(items: Sequence[DibcoItem], cfg, illum: str, workers: int, seed: int = 
     else:
         per_image = [_tune_one(j) for j in jobs]
     result = {"illum": illum, "years": sorted({it.year for it in items}), "n_images": len(items), "best": {}}
-    for method, spec in (("sauvola", SAUVOLA_GRID), ("niblack", NIBLACK_GRID), ("tuned", TUNED_GRID)):
+    for method, spec in (("sauvola", SAUVOLA_GRID), ("niblack", NIBLACK_GRID), ("tuned", TUNED_GRID),
+                         ("wolf", WOLF_GRID)):
         mean_f = np.mean([pi[method] for pi in per_image], axis=0)
         i = int(np.argmax(mean_f))
         result["best"][method] = {"params": grid(spec)[i], "mean_fmeasure": float(mean_f[i]),
@@ -139,7 +149,7 @@ def apply_params(cfg, best: Dict[str, dict]):
     """A copy of cfg with the tuned parameters written into cfg.binarize.<method>."""
     d = cfg.to_dict()
     for method, b in best.items():
-        d["binarize"][method].update(b["params"])
+        d["binarize"].setdefault(method, {}).update(b["params"])
     return Config(d)
 
 
@@ -149,7 +159,7 @@ def _table_one(args) -> List[dict]:
     cfgs = {name: Config(c) for name, c in cfg_dicts.items()}
     rows = []
     for illum in ILLUMS:
-        for degraded in (False, True):
+        for degraded in CONDITIONS:
             gray, gt = prepare(item, illum, cfgs["default"], degraded, seed)
             for pset, cfg in cfgs.items():
                 for m in methods:
@@ -162,7 +172,7 @@ def _table_one(args) -> List[dict]:
 
 
 def table(items: Sequence[DibcoItem], cfg, tuned_best: Optional[Dict[str, dict]], workers: int,
-          seed: int = 0, methods: Sequence[str] = ("otsu", "sauvola", "niblack", "tuned")) -> List[dict]:
+          seed: int = 0, methods: Sequence[str] = ("otsu", "sauvola", "niblack", "tuned", "wolf")) -> List[dict]:
     cfg_dicts = {"default": apply_params(cfg, {m: {"params": p} for m, p in LITERATURE_DEFAULTS.items()}).to_dict()}
     if tuned_best:
         cfg_dicts["tuned"] = apply_params(cfg, tuned_best).to_dict()
@@ -182,17 +192,21 @@ def summarize(rows: List[dict]) -> Dict[Tuple, Dict[str, float]]:
                 "psnr": float(np.mean([r["psnr"] for r in v])), "n": len(v)} for k, v in groups.items()}
 
 
+def _cond(d) -> str:
+    return "faded" if d == "faded" else ("degraded" if d else "clean")
+
+
 def to_markdown(summary: Dict[Tuple, Dict[str, float]], years: Sequence[int], tuned_info: Optional[dict]) -> str:
     """`years` = the years actually evaluated (DIBCO had no 2015 edition, for example)."""
     lines = [f"# DIBCO binarization (held-out years {', '.join(map(str, years))})", "",
              "F-measure in % / PSNR in dB, averaged over images. \"tuned params\" = grid search on the "
              "tuning years only" + (f" ({', '.join(map(str, tuned_info['years']))}, illum={tuned_info['illum']})."
                                      if tuned_info else "."), "",
-             "| method | params | " + " | ".join(f"{i} {'degraded' if d else 'clean'}" for d in (False, True) for i in ILLUMS) + " |",
-             "|---|---|" + "---|" * 6]
+             "| method | params | " + " | ".join(f"{i} {_cond(d)}" for d in CONDITIONS for i in ILLUMS) + " |",
+             "|---|---|" + "---|" * (len(ILLUMS) * len(CONDITIONS))]
     for (m, pset) in sorted({(k[0], k[1]) for k in summary}, key=lambda x: (x[0], x[1] != "default")):
         cells = []
-        for d in (False, True):
+        for d in CONDITIONS:
             for i in ILLUMS:
                 s = summary.get((m, pset, i, d))
                 cells.append(f"{s['fmeasure']:.1f} / {s['psnr']:.2f}" if s else "-")

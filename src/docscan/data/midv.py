@@ -308,7 +308,7 @@ def _ftp_fetch(name: str, dst: Path, timeout: float = 60.0) -> Path:
                 ftp.retrbinary(f"RETR {name}.zip", fh.write, blocksize=1 << 16, rest=have or None)
     got = part.stat().st_size
     if size is not None and got != size:
-        raise IOError(f"{name}: {got} of {size} bytes")
+        raise OSError(f"{name}: {got} of {size} bytes")
     final = dst / f"{name}.zip"
     part.replace(final)
     return final

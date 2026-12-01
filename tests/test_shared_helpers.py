@@ -1,5 +1,4 @@
 """Shared (frozen) helper behaviour added in contract v1.1."""
-from pathlib import Path
 
 import numpy as np
 import pytest

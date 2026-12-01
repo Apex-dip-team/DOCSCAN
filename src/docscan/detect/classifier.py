@@ -19,7 +19,7 @@ from typing import Dict, Optional, Tuple
 import numpy as np
 
 from ..config import resolve_path
-from .features import FEATURE_NAMES
+from .features import FEATURE_NAMES, feature_names
 
 log = logging.getLogger("docscan.detect.classifier")
 
@@ -28,24 +28,25 @@ _CACHE: Dict[Tuple[str, float], dict] = {}
 _WARNED_MISSING: set = set()
 
 
-def save_model(estimator, path, meta: Optional[dict] = None) -> Path:
+def save_model(estimator, path, meta: Optional[dict] = None, names=None) -> Path:
     import joblib
     import sklearn
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    obj = {"model": estimator, "feature_names": list(FEATURE_NAMES), "version": MODEL_VERSION,
+    obj = {"model": estimator, "feature_names": list(names or FEATURE_NAMES), "version": MODEL_VERSION,
            "sklearn_version": sklearn.__version__}
     obj.update(meta or {})
     joblib.dump(obj, path, compress=3)
     return path
 
 
-def load_model(path) -> dict:
-    """Load a saved model dict. Raises ValueError if it was trained on other features."""
+def load_model(path, names=None) -> dict:
+    """Load a saved model dict. Raises ValueError if it was trained on other features than
+    `names` (default FEATURE_NAMES; pass feature_names(cfg) when the extended set is on)."""
     import joblib
     import sklearn
     obj = joblib.load(path)
-    if list(obj.get("feature_names", [])) != list(FEATURE_NAMES):
+    if list(obj.get("feature_names", [])) != list(names or FEATURE_NAMES):
         raise ValueError(f"{path}: model was trained on different features; retrain it")
     if obj.get("sklearn_version") != sklearn.__version__:
         log.warning("%s was saved with scikit-learn %s, running %s: predictions may differ",
@@ -65,7 +66,7 @@ def get_model(cfg) -> Optional[dict]:
     key = (str(path), path.stat().st_mtime)
     if key not in _CACHE:
         try:
-            model = load_model(path)
+            model = load_model(path, feature_names(cfg))
         except Exception as e:  # corrupt / incompatible file: detect_all must still never raise
             log.warning("cannot use cascade model %s (%s): using the heuristic stage only", path, e)
             return None
@@ -75,7 +76,8 @@ def get_model(cfg) -> Optional[dict]:
 
 
 def predict_proba_batch(model: dict, X: np.ndarray) -> np.ndarray:
-    X = np.asarray(X, np.float32).reshape(-1, len(FEATURE_NAMES))
+    X = np.asarray(X, np.float32)
+    X = X.reshape(1, -1) if X.ndim == 1 else X.reshape(len(X), -1)
     if len(X) == 0:
         return np.zeros(0, np.float64)
     est = model["model"]

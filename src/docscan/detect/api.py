@@ -1,5 +1,5 @@
 """
-Member A owns this package.  PUBLIC CONTRACT (signatures frozen, bodies are STUBS):
+Member A owns this package.  PUBLIC CONTRACT (signatures frozen):
 
     find_candidates(scene_bgr, cfg)              -> List[Candidate]
     classify_candidates(scene_bgr, cands, cfg)   -> List[Detection]   # ALL candidates, with accepted flag

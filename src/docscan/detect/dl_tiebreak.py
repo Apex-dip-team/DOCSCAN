@@ -109,7 +109,7 @@ class DLHead:
         return path
 
     @classmethod
-    def load(cls, path) -> "DLHead":
+    def load(cls, path) -> DLHead:
         import joblib
         obj = joblib.load(path)
         if obj.get("version") != HEAD_VERSION:

@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from docscan.config import load_config
 from docscan.data.assets import make_distractor, render_text_page
-from docscan.detect.features import FEATURE_NAMES, extract_features, rectify_thumbnail
+from docscan.detect.features import FEATURE_NAMES, extract_features, feature_names, rectify_thumbnail, scene_context
 from docscan.geometry import order_quad, quad_area
 from docscan.io_utils import get_rng
 from docscan.types import Candidate
@@ -38,8 +38,9 @@ def test_vector_shape_and_names(cfg):
     page, _ = render_text_page(get_rng(0), (420, 600), "note")
     scene, cand = _scene_with(page)
     v = extract_features(scene, cand, cfg)
-    assert v.shape == (len(FEATURE_NAMES),) and v.dtype == np.float32
-    assert len(set(FEATURE_NAMES)) == len(FEATURE_NAMES)
+    names = feature_names(cfg)  # base FEATURE_NAMES (+ EXTRA_NAMES with cascade.features.extended)
+    assert v.shape == (len(names),) and v.dtype == np.float32
+    assert len(set(names)) == len(names) and names[:len(FEATURE_NAMES)] == FEATURE_NAMES
     assert np.all(np.isfinite(v))
 
 
@@ -74,7 +75,7 @@ def test_text_lines_found_when_page_is_rotated_90(cfg):
 def test_degenerate_quads_never_nan(cfg, quad):
     scene = np.full((300, 400, 3), 128, np.uint8)
     v = extract_features(scene, Candidate(0, quad, None, "overlap_resolved", 0.0, 1.0), cfg)
-    assert v.shape == (len(FEATURE_NAMES),) and np.all(np.isfinite(v))
+    assert v.shape == (len(feature_names(cfg)),) and np.all(np.isfinite(v))
 
 
 def test_deterministic_and_contour_none(cfg):
@@ -96,8 +97,9 @@ def test_thumbnail_keeps_aspect():
 
 def test_speed_60_candidates(cfg):
     scene, cand = _scene_with(render_text_page(get_rng(6), (420, 600), "note")[0])
-    extract_features(scene, cand, cfg)
+    ctx = scene_context(scene, cfg)  # once per scene, as run_cascade does
+    extract_features(scene, cand, cfg, ctx)
     t = time.perf_counter()
     for _ in range(60):
-        extract_features(scene, cand, cfg)
+        extract_features(scene, cand, cfg, ctx)
     assert time.perf_counter() - t < 2.0

@@ -27,7 +27,7 @@ def read_gray(path) -> np.ndarray:
 def write_image(path, img: np.ndarray) -> None:
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     if not cv2.imwrite(str(path), img):
-        raise IOError(f"cannot write image: {path}")
+        raise OSError(f"cannot write image: {path}")
 
 
 def ensure_dir(path) -> Path:
@@ -57,7 +57,7 @@ def write_json(path, obj: Any) -> None:
 
 
 def read_json(path) -> Any:
-    with open(path, "r") as f:
+    with open(path) as f:
         return json.load(f)
 
 

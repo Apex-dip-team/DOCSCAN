@@ -89,7 +89,7 @@ def rectify(scene_bgr: np.ndarray, det: Detection, cfg) -> RectifiedDoc:
         log.warning("det %s: warp failed (%s), using the bounding box of the quad", det.det_id, e)
         x0, y0 = np.floor(quad.min(axis=0))
         x1, y1 = np.maximum(np.ceil(quad.max(axis=0)), [x0 + 2, y0 + 2])
-        quad =np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], np.float32)
+        quad = np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], np.float32)
         img, H = _warp(scene_bgr, quad, cfg, interp)
 
     out = RectifiedDoc(det_id=det.det_id, image=img, H=H, quad=quad)

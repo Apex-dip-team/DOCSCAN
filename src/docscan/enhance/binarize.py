@@ -6,7 +6,7 @@ Member B owns this file.  PUBLIC CONTRACT:
 
 Output convention: uint8 {0,255}, 0 = ink, 255 = paper.
 
-otsu / sauvola / niblack are the standard baselines, used as-is. "tuned" is ours: Sauvola at
+otsu / sauvola / niblack / wolf are the standard baselines, used as-is (wolf: P6, for faded print). "tuned" is ours: Sauvola at
 several window sizes, a majority vote between them, then cleanup (blank areas forced to paper,
 specks removed, small gaps in strokes closed, page-edge lines dropped).
 """
@@ -45,6 +45,21 @@ def niblack_ink(gray: np.ndarray, window: int, k: float) -> np.ndarray:
     return gray <= threshold_niblack(gray, window_size=_odd(window), k=float(k))
 
 
+def wolf_ink(gray: np.ndarray, window: int, k: float) -> np.ndarray:
+    """Wolf & Jolion (2004): T = (1 - k) m + k M + k (s / R) (m - M), with m, s the local mean and
+    std, M the darkest grey of the page (0.5th percentile, robust to a few dead pixels) and R the
+    largest local std. Unlike Sauvola's fixed R = 128, R follows the page's own contrast, so faint
+    print on a low-contrast page (a faded receipt) is still separated from the paper."""
+    g = gray.astype(np.float32)
+    kk = (_odd(window), _odd(window))
+    m = cv2.boxFilter(g, -1, kk, borderType=cv2.BORDER_REFLECT)
+    s = np.sqrt(np.maximum(cv2.boxFilter(g * g, -1, kk, borderType=cv2.BORDER_REFLECT) - m * m, 0))
+    M = float(np.percentile(g, 0.5))
+    R = max(float(s.max()), 1e-6)
+    k = float(k)
+    return g <= (1 - k) * m + k * M + k * (s / R) * (m - M)
+
+
 def _local_std(gray: np.ndarray, window: int) -> np.ndarray:
     g = gray.astype(np.float32)
     k = (_odd(window), _odd(window))
@@ -56,7 +71,7 @@ def _local_std(gray: np.ndarray, window: int) -> np.ndarray:
 def remove_small_components(ink: np.ndarray, min_px: int) -> np.ndarray:
     if min_px <= 1 or not ink.any():
         return ink
-    n, lab, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
+    _, lab, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
     keep = stats[:, cv2.CC_STAT_AREA] >= min_px
     keep[0] = False  # label 0 is the background
     return keep[lab]
@@ -77,7 +92,7 @@ def remove_border_lines(ink: np.ndarray, max_thick_frac: float, min_len_frac: fl
     edge_ink = ink & band
     if not edge_ink.any():
         return ink
-    n, lab, stats, _ = cv2.connectedComponentsWithStats(edge_ink.astype(np.uint8), connectivity=8)
+    _, lab, stats, _ = cv2.connectedComponentsWithStats(edge_ink.astype(np.uint8), connectivity=8)
     drop = (stats[:, cv2.CC_STAT_WIDTH] >= min_len_frac * w) | (stats[:, cv2.CC_STAT_HEIGHT] >= min_len_frac * h)
     drop[0] = False
     return ink & ~drop[lab]
@@ -89,7 +104,7 @@ def estimate_text_height(gray: np.ndarray) -> Optional[float]:
     ink = otsu_ink(gray)
     if not ink.any():
         return None
-    n, _, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
+    _, _, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
     h_img, w_img = gray.shape
     hs = stats[1:, cv2.CC_STAT_HEIGHT]
     ok = ((stats[1:, cv2.CC_STAT_AREA] >= 4) & (hs >= 3) & (hs <= h_img / 4)
@@ -128,6 +143,19 @@ def tuned_ink(gray: np.ndarray, t, cache: Optional[dict] = None) -> np.ndarray:
         return cache[key]
 
     windows, min_px = tuned_scales(gray, t, cache)
+    fw = t.get("faint_wolf")
+    if fw is not None and float(t.get("faint_max_contrast", 0)) > 0:
+        # P6: a faint page (faded thermal receipt): Sauvola's fixed R = 128 puts the threshold far below
+        # weak ink, so almost nothing is found. The page's strongest local contrast tells: below
+        # faint_max_contrast use Wolf-Jolion, whose R follows the page. Chosen on the DIBCO tuning years:
+        # faded F 63.0 -> 84.0, clean / uneven unchanged (their contrast never falls that low).
+        R = float(np.percentile(_local_std(gray, windows[len(windows) // 2]), 99.5))
+        if R < float(t.faint_max_contrast):
+            ink = wolf_ink(gray, int(fw.window), float(fw.k))
+            # a BLANK page is low-contrast too: there Wolf scales its threshold to the paper noise and
+            # marks a large share of it as ink; faint text covers far less of a page
+            if ink.mean() <= float(t.get("faint_max_ink", 0.25)):
+                return ink
     votes = sum(sauvola(w).astype(np.uint8) for w in windows)
     ink = votes * 2 > len(windows)  # strict majority
     min_std = float(t.get("min_local_std", 0))
@@ -158,6 +186,9 @@ def binarize_gray(gray: np.ndarray, method: str, cfg) -> np.ndarray:
         ink = niblack_ink(gray, b.niblack.window, b.niblack.k)
     elif method == "tuned":
         ink = tuned_ink(gray, b.tuned)
+    elif method == "wolf":
+        w = b.get("wolf")
+        ink = wolf_ink(gray, int(w.window) if w is not None else 41, float(w.k) if w is not None else 0.5)
     else:
         raise ValueError(f"binarize method must be one of {BINARIZE_METHODS}, got {method!r}")
     return _to_binary(ink)

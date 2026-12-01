@@ -39,11 +39,11 @@ Quad = np.ndarray  # alias, see conventions above
 # Allowed string values (validated in docscan.validate)
 SOURCES = ("contour", "hough", "overlap_resolved")
 DECIDERS = ("heuristic", "ml", "dl")
-BINARIZE_METHODS = ("otsu", "sauvola", "niblack", "tuned")
+BINARIZE_METHODS = ("otsu", "sauvola", "niblack", "tuned", "wolf")   # wolf: P6
 ILLUM_METHODS = ("none", "bgsub", "homomorphic")
 OBJECT_KINDS = ("document", "distractor")
-DOC_SUBTYPES = ("id", "receipt", "note")
-DISTRACTOR_SUBTYPES = ("blank_paper", "folder", "book", "photo", "device")
+DOC_SUBTYPES = ("id", "receipt", "note", "card")          # card: business card (P2)
+DISTRACTOR_SUBTYPES = ("blank_paper", "folder", "book", "photo", "device", "screen", "plastic")  # +P2
 TIERS = ("T0", "T1", "T2")  # T0: no overlap, T1: overlap < 20%, T2: overlap 20-50%
 
 

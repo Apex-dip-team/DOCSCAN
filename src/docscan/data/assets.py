@@ -416,8 +416,202 @@ def _device(rng, w: int, h: int, tcfg, texture=None) -> Tuple[np.ndarray, np.nda
     return img, alpha
 
 
+def _screen(rng, w: int, h: int, tcfg, texture=None) -> np.ndarray:
+    """Monitor / laptop screen showing application windows: white panels with lines of text inside
+    a dark bezel. Looks a lot like a document from far away (hard negative: windows on a monitor
+    were accepted as pages on a real desk photo)."""
+    bez = max(2, int(min(w, h) * rng.uniform(0.03, 0.07)))
+    img = np.full((h, w, 3), int(rng.integers(10, 45)), np.uint8)
+    desk = _rand_color(rng, 40, 200)
+    sw, sh = w - 2 * bez, h - 2 * bez
+    scr = _colorize(_fractal(rng, sh, sw, cells=(0.8, 0.3)), desk * 0.8, np.minimum(desk * 1.1, 255))
+    for _ in range(int(rng.integers(1, 4))):  # application windows
+        ww, wh = int(sw * rng.uniform(0.35, 0.8)), int(sh * rng.uniform(0.35, 0.85))
+        x0, y0 = int(rng.integers(0, max(1, sw - ww))), int(rng.integers(0, max(1, sh - wh)))
+        cv2.rectangle(scr, (x0, y0), (x0 + ww, y0 + wh), (int(rng.integers(235, 256)),) * 3, -1)
+        bar = max(2, int(wh * rng.uniform(0.05, 0.1)))
+        cv2.rectangle(scr, (x0, y0), (x0 + ww, y0 + bar), tuple(int(v) for v in _rand_color(rng, 60, 220)), -1)
+        lh = max(3, int(wh * rng.uniform(0.03, 0.06)))
+        for y in range(y0 + bar + lh, y0 + wh - lh, int(lh * 1.6)):
+            if rng.random() < 0.15:  # coloured block (toolbar, image, chart)
+                cv2.rectangle(scr, (x0 + lh, y), (x0 + int(ww * rng.uniform(0.3, 0.9)), y + 2 * lh),
+                              tuple(int(v) for v in _rand_color(rng, 60, 230)), -1)
+                continue
+            x1 = x0 + lh + int((ww - 2 * lh) * rng.uniform(0.3, 1.0))
+            cv2.line(scr, (x0 + lh, y), (x1, y), (int(rng.integers(20, 90)),) * 3, max(1, lh // 3))
+    img[bez:bez + sh, bez:bez + sw] = scr
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)  # emitted light + a glare band on the glass
+    t = (xx / max(w, 1) + yy / max(h, 1)) / 2.0
+    glare = np.exp(-((t - rng.uniform(0.2, 0.8)) ** 2) / (2 * rng.uniform(0.05, 0.15) ** 2)) * rng.uniform(0, 50)
+    return np.clip(img.astype(np.float32) * rng.uniform(0.9, 1.15) + glare[..., None], 0, 255).astype(np.uint8)
+
+
+def _plastic(rng, w: int, h: int, tcfg, texture=None) -> Tuple[np.ndarray, np.ndarray]:
+    """Glossy white / light grey plastic surface (tray, printer lid, whiteboard): bright, colourless
+    and rectangular like paper, but with a specular sheen and no text (hard negative)."""
+    v = rng.uniform(200, 250)
+    tint = rng.uniform(0.95, 1.03, 3).astype(np.float32)
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    ang = rng.uniform(0, 2 * np.pi)
+    grad = (np.cos(ang) * xx / max(w, 1) + np.sin(ang) * yy / max(h, 1))
+    base = v * (1 - rng.uniform(0.05, 0.2) * (grad - grad.min()) / max(float(np.ptp(grad)), 1e-6))
+    t = (xx / max(w, 1) - yy / max(h, 1))
+    sheen = np.exp(-((t - rng.uniform(-0.5, 0.5)) ** 2) / (2 * rng.uniform(0.02, 0.08) ** 2)) * rng.uniform(10, 40)
+    img = np.clip((base + sheen)[..., None] * tint, 0, 255).astype(np.uint8)
+    for _ in range(int(rng.integers(0, 4))):  # small objects lying on it (pens, clips, a phone)
+        c = (int(rng.integers(10, 120)),) * 3
+        p0 = (int(rng.integers(0, w)), int(rng.integers(0, h)))
+        L = rng.uniform(0.1, 0.4) * max(w, h)
+        a = rng.uniform(0, np.pi)
+        p1 = (int(p0[0] + L * np.cos(a)), int(p0[1] + L * np.sin(a)))
+        cv2.line(img, p0, p1, c, max(2, int(min(w, h) * rng.uniform(0.01, 0.03))), cv2.LINE_AA)
+    alpha = np.zeros((h, w), np.uint8)
+    r = max(1, int(min(w, h) * rng.uniform(0.0, 0.06)))
+    cv2.rectangle(alpha, (r, 0), (w - 1 - r, h - 1), 255, -1)
+    cv2.rectangle(alpha, (0, r), (w - 1, h - 1 - r), 255, -1)
+    for cx, cy in ((r, r), (w - 1 - r, r), (w - 1 - r, h - 1 - r), (r, h - 1 - r)):
+        cv2.circle(alpha, (cx, cy), r, 255, -1, cv2.LINE_AA)
+    return _paper_grain(rng, img, sigma=float(rng.uniform(0.5, 1.5))), alpha
+
+
 _DISTRACTORS = {"blank_paper": _blank_paper, "folder": _folder, "book": _book,
-                "photo": _photo, "device": _device}
+                "photo": _photo, "device": _device, "screen": _screen, "plastic": _plastic}
+
+
+# ----------------------------------------------------------------------------
+# P2: documents the first generator never drew (handwriting, business cards)
+# ----------------------------------------------------------------------------
+def _cursive_word(rng, x0: float, base: float, xh: float, width: float, slant: float) -> np.ndarray:
+    """Polyline of one pseudo-cursive word: a looping stroke along the baseline (letters joined),
+    with an occasional ascender / descender loop. Not real letters, but the texture of handwriting:
+    connected strokes, loops, irregular height, a common slant."""
+    n_letters = max(2, int(width / (xh * rng.uniform(0.55, 0.8))))
+    pts = []
+    x = x0
+    step = width / n_letters
+    for i in range(n_letters):
+        kind = rng.random()
+        hgt = xh * rng.uniform(0.75, 1.1)
+        if kind < 0.18:
+            hgt = xh * rng.uniform(1.8, 2.5)     # ascender (l, h, k, b)
+        elif kind < 0.28:
+            hgt = -xh * rng.uniform(1.0, 1.6)    # descender (g, y, p)
+        ts = np.linspace(0, 1, 10)
+        xs = x + ts * step + 0.35 * step * np.sin(2 * np.pi * ts)  # the loop: back-and-forth in x
+        ys = base - (hgt if hgt > 0 else 0) * np.sin(np.pi * ts) ** 2 + (-hgt if hgt < 0 else 0) * np.sin(np.pi * ts) ** 2 * (ts > 0.5)
+        pts += list(zip(xs, ys))
+        x += step
+    p = np.asarray(pts, np.float64)
+    p[:, 0] += (base - p[:, 1]) * slant  # common slant
+    p[:, 1] += rng.normal(0, xh * 0.04, len(p))
+    return p
+
+
+def render_handwritten_note(rng: np.random.Generator, size_wh: Tuple[int, int]) -> np.ndarray:
+    """A handwritten letter or note: white, cream or yellowed paper (sometimes ruled), lines of
+    pseudo-cursive in ballpoint / fountain-pen ink. No text ground truth (OCR skips it)."""
+    w, h = int(size_wh[0]), int(size_wh[1])
+    old = rng.random() < 0.35
+    paper = (np.array([rng.uniform(150, 200), rng.uniform(200, 230), rng.uniform(225, 245)]) if old
+             else np.array(_paper_rgb(rng, "note")[::-1], np.float64))
+    img = np.full((h, w, 3), paper, np.float32)
+    if old:  # stains and darker edges of an old page
+        f = _fractal(rng, h, w, cells=(0.5, 0.15, 0.05))
+        img *= (0.85 + 0.15 * f)[..., None]
+    img = np.clip(img, 0, 255).astype(np.uint8)
+    xh = h * rng.uniform(0.008, 0.02)            # x-height
+    line_gap = xh * rng.uniform(3.0, 4.5)
+    mx, my = w * rng.uniform(0.05, 0.12), h * rng.uniform(0.05, 0.1)
+    if rng.random() < 0.3:  # ruled paper
+        for y in np.arange(my + line_gap, h - my, line_gap):
+            cv2.line(img, (0, int(y)), (w - 1, int(y)), (200, 170, 140), max(1, h // 700), cv2.LINE_AA)
+    ink = ((int(rng.integers(90, 170)), int(rng.integers(30, 70)), int(rng.integers(10, 50))) if rng.random() < 0.5
+           else (int(rng.integers(10, 60)),) * 3 if rng.random() < 0.6
+           else (int(rng.integers(20, 50)), int(rng.integers(40, 70)), int(rng.integers(70, 110))))  # blue/black/brown (BGR)
+    thick = max(1, int(round(xh * rng.uniform(0.12, 0.22))))
+    slant = rng.uniform(0.1, 0.45)
+    y = my + line_gap
+    full = rng.random() < 0.7                  # letters fill the page; short notes stop early
+    n_lines = int((h - 2 * my) / line_gap) if full else int(rng.integers(3, 9))
+    for _ in range(n_lines):
+        if y > h - my:
+            break
+        x = mx + (w * rng.uniform(0.0, 0.08) if rng.random() < 0.2 else 0)  # indented paragraph
+        right = w - mx - w * rng.uniform(0.0, 0.15)
+        while x < right - 2 * xh:
+            ww = min(right - x, xh * rng.uniform(2.0, 7.0))
+            p = _cursive_word(rng, x, y, xh, ww, slant)
+            cv2.polylines(img, [np.round(p * 8).astype(np.int32).reshape(-1, 1, 2)], False, ink, thick,
+                          cv2.LINE_AA, shift=3)
+            x += ww + xh * rng.uniform(0.8, 1.6)
+        y += line_gap * rng.uniform(0.95, 1.05)
+    if rng.random() < 0.4:  # a signature-like flourish
+        p = _cursive_word(rng, w * 0.55, y + line_gap, xh * 1.5, w * 0.3, slant)
+        cv2.polylines(img, [np.round(p * 8).astype(np.int32).reshape(-1, 1, 2)], False, ink, thick + 1, cv2.LINE_AA, shift=3)
+    return _paper_grain(rng, img, sigma=float(rng.uniform(1.0, 3.0)))
+
+
+def render_business_card(rng: np.random.Generator, size_wh: Tuple[int, int]) -> Tuple[np.ndarray, str]:
+    """A business card: logo + company, a large name, a title, a few small contact lines; white,
+    cream or a pale colour, sometimes a coloured band. Returns (BGR, text)."""
+    w, h = int(size_wh[0]), int(size_wh[1])
+    bg = (np.array([rng.uniform(235, 255)] * 3) if rng.random() < 0.7
+          else np.minimum(_rand_color(rng, 150, 255) * 0.3 + 180, 255))
+    pil = Image.new("RGB", (w, h), tuple(int(v) for v in bg[::-1]))
+    draw = ImageDraw.Draw(pil)
+    accent = tuple(int(v) for v in _rand_color(rng, 20, 200)[::-1])
+    ink = (int(rng.integers(10, 60)),) * 3
+    family = str(rng.choice(["DejaVuSans", "DejaVuSerif"]))
+    lines: List[str] = []
+    if rng.random() < 0.35:  # coloured band along one edge
+        bh = int(h * rng.uniform(0.08, 0.2))
+        draw.rectangle([0, h - bh, w, h] if rng.random() < 0.5 else [0, 0, w, bh], fill=accent)
+    centred = rng.random() < 0.35
+    m = int(w * rng.uniform(0.06, 0.1))
+    y = int(h * rng.uniform(0.08, 0.16))
+    s = int(h * rng.uniform(0.07, 0.11))
+    company = " ".join(_words(rng, int(rng.integers(1, 3)))).title()
+    if rng.random() < 0.8:  # logo: a coloured shape next to (or above) the company name
+        r = int(s * 0.7)
+        shape = rng.integers(0, 3)
+        box = [m, y, m + 2 * r, y + 2 * r]
+        (draw.ellipse if shape == 0 else draw.rectangle)(box, fill=accent) if shape < 2 else \
+            draw.polygon([(m + r, y), (m + 2 * r, y + 2 * r), (m, y + 2 * r)], fill=accent)
+    fb = _font(f"{family}-Bold.ttf", s)
+    cx = m + int(s * 1.8)
+    draw.text((cx, y), company, font=fb, fill=accent)
+    lines.append(company)
+    name = " ".join(_words(rng, 2)).title()
+    fn = _font(f"{family}-Bold.ttf", int(s * rng.uniform(1.1, 1.5)))
+    y = int(h * rng.uniform(0.35, 0.45))
+    nx = (w - draw.textlength(name, font=fn)) / 2 if centred else m
+    draw.text((nx, y), name, font=fn, fill=ink)
+    lines.append(name)
+    fs = _font(f"{family}.ttf", max(6, int(s * rng.uniform(0.55, 0.75))))
+    y += int(s * 1.7)
+    title = " ".join(_words(rng, int(rng.integers(1, 3)))).title()
+    draw.text(((w - draw.textlength(title, font=fs)) / 2 if centred else m, y), title, font=fs, fill=ink)
+    lines.append(title)
+    y += int(s * 1.4)
+    for _ in range(int(rng.integers(2, 5))):  # phone, mail, address
+        if y > h - int(s * 1.2):
+            break
+        kind = rng.integers(0, 3)
+        txt = (f"Tel {rng.integers(100, 999)}-{rng.integers(1000, 9999)}" if kind == 0 else
+               f"{_words(rng, 1)[0]}@{_words(rng, 1)[0]}.com" if kind == 1 else
+               f"{rng.integers(1, 200)} {' '.join(_words(rng, 2)).title()} St")
+        draw.text(((w - draw.textlength(txt, font=fs)) / 2 if centred else m, y), txt, font=fs, fill=ink)
+        lines.append(txt)
+        y += int(s * 0.95)
+    bgr = cv2.cvtColor(np.asarray(pil), cv2.COLOR_RGB2BGR)
+    return _paper_grain(rng, bgr, sigma=float(rng.uniform(0.5, 2.0))), "\n".join(lines)
+
+
+def light_desk(rng: np.random.Generator, size_wh: Tuple[int, int]) -> np.ndarray:
+    """White / very light desk (white table, white sheet): white-on-white is a known failure."""
+    w, h = size_wh
+    c = np.full(3, rng.uniform(200, 245), np.float32) * rng.uniform(0.95, 1.04, 3).astype(np.float32)
+    return _colorize(_fractal(rng, h, w, cells=(0.8, 0.3)), c * 0.94, np.minimum(c * 1.04, 255))
 
 
 def make_distractor_rgba(rng: np.random.Generator, subtype: str, size_wh: Tuple[int, int],
@@ -447,7 +641,7 @@ def make_distractor(rng: np.random.Generator, subtype: str, size_wh: Tuple[int, 
 # ----------------------------------------------------------------------------
 def hash_split(key: str, fracs: Sequence[float] = (0.70, 0.15, 0.15), seed: int = 42) -> str:
     """Stable split for a source identity (file path / id): independent of listing order."""
-    hv = int(hashlib.sha1(f"{seed}:{key}".encode("utf-8")).hexdigest()[:12], 16) / float(16 ** 12)
+    hv = int(hashlib.sha1(f"{seed}:{key}".encode()).hexdigest()[:12], 16) / float(16 ** 12)
     edges = np.cumsum(fracs)
     for name, e in zip(_SPLITS, edges):
         if hv < e:

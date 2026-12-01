@@ -30,7 +30,7 @@ from ..types import Candidate, SceneAnnotation
 from . import classifier
 from .candidates import find_candidates
 from .cascade import decide
-from .features import FEATURE_NAMES, extract_features
+from .features import FEATURE_NAMES, extract_features, feature_names, scene_context
 from .heuristics import heuristic_stage
 
 log = logging.getLogger("docscan.detect.train_cascade")
@@ -87,7 +87,9 @@ def _scene_rows(json_path: str, cfg) -> dict:
     img = read_image(ann.image_path)
     cands = find_candidates(img, cfg)
     quads = [c.quad for c in cands]
-    feats = np.stack([extract_features(img, c, cfg) for c in cands]) if cands else np.zeros((0, len(FEATURE_NAMES)), np.float32)
+    names = feature_names(cfg)
+    ctx = scene_context(img, cfg) if cands and len(names) > len(FEATURE_NAMES) else None
+    feats = np.stack([extract_features(img, c, cfg, ctx) for c in cands]) if cands else np.zeros((0, len(names)), np.float32)
     return {
         "scene_id": ann.scene_id, "tier": ann.tier,
         "feats": feats.astype(np.float32),
@@ -104,6 +106,15 @@ _WCFG = {}
 
 def _init(cfg) -> None:
     logging.basicConfig(level=logging.WARNING)
+    # one thread per worker process: N workers x (torch / OpenCV / BLAS threads each) oversubscribes
+    # the CPU (measured: load average 200 on 16 cores, 1 scene/s) once the learned map runs per scene
+    from ..eval.dibco_experiment import _init_worker
+    _init_worker()
+    try:
+        import torch
+        torch.set_num_threads(1)
+    except ImportError:
+        pass
     _WCFG["cfg"] = cfg
 
 
@@ -114,13 +125,26 @@ def _work(json_path: str) -> dict:
 def _cache_key(split_root: Path, cfg, n: int) -> str:
     man = split_root / "manifest.json"
     parts = {"detect": cfg.detect.to_dict(), "features": cfg.cascade.features.to_dict(),
-             "names": FEATURE_NAMES, "eval": cfg.eval.to_dict(), "n": n,
+             "names": feature_names(cfg), "eval": cfg.eval.to_dict(), "n": n,
              "manifest": read_json(man) if man.exists() else None}
+    learned = getattr(cfg.detect, "learned", None)
+    if learned is not None and bool(learned.enabled):
+        # the candidates depend on the learned map's weights, not only on the config
+        mp = resolve_path(learned.model_path)
+        parts["learned_model"] = hashlib.sha1(mp.read_bytes()).hexdigest() if mp.exists() else None
     return hashlib.sha1(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()[:12]
 
 
 def build_dataset(split_root, cfg, workers: int = 1, cache_dir=None, n: Optional[int] = None) -> List[dict]:
-    """Candidate rows for every scene of a split (list of per-scene dicts), cached on disk."""
+    """Candidate rows for every scene of a split (list of per-scene dicts), cached on disk.
+    `split_root` may be a list of split roots (P2: the original split + an extra hard-case split);
+    the rows are concatenated, each root cached on its own."""
+    if isinstance(split_root, (list, tuple)):
+        return [r for root in split_root for r in build_dataset(root, cfg, workers, cache_dir, n)]
+    return [{**r, "root": str(split_root)} for r in _build_dataset(Path(split_root), cfg, workers, cache_dir, n)]
+
+
+def _build_dataset(split_root: Path, cfg, workers: int, cache_dir, n: Optional[int]) -> List[dict]:
     from ..data.annotations import list_annotations
     split_root = Path(split_root)
     paths = [str(p) for p in list_annotations(split_root)][: n or None]
@@ -257,9 +281,34 @@ def _fmt(name: str, m: dict) -> str:
             f"tp {r['tp']} fp {r['fp']} fn {r['fn']} tn {r['tn']}")
 
 
-def train(train_root, val_root, out, cfg, workers: int = 1, cache_dir=None, n_train: Optional[int] = None) -> dict:
+def ignore_subtypes(rows: List[dict], subtypes, min_overlap: float = 0.3) -> int:
+    """Mark candidates lying on distractors of the given subtypes as 'ignored' (-1) in the training
+    labels, so they are neither negatives nor positives. Used to drop a hard-negative kind that
+    looks too much like real paper to the features (P2: glossy 'plastic' surfaces taught the model to
+    distrust large bright receipts on real photos). Returns how many candidates were changed."""
+    from ..data.annotations import load_annotation
+    subtypes = set(subtypes)
+    n = 0
+    for r in rows:
+        ann = load_annotation(Path(r["root"]) / "annotations" / f"{r['scene_id']}.json")
+        bad = [o.quad for o in ann.objects if o.kind == "distractor" and o.subtype in subtypes]
+        if not bad:
+            continue
+        y = r["y_pos"].copy()
+        for i, q in enumerate(r["quads"]):
+            if y[i] == 0 and any(quad_iou(q, b) > min_overlap for b in bad):
+                y[i] = -1
+                n += 1
+        r["y_pos"] = y
+    return n
+
+
+def train(train_root, val_root, out, cfg, workers: int = 1, cache_dir=None, n_train: Optional[int] = None,
+          ignore=None) -> dict:
     """Train both model kinds, replay the cascade on val, save the better one. Returns the report."""
     tr_rows = build_dataset(train_root, cfg, workers, cache_dir, n_train)
+    if ignore:
+        log.info("ignoring %d candidates on %s distractors", ignore_subtypes(tr_rows, ignore), ",".join(ignore))
     va_rows = build_dataset(val_root, cfg, workers, cache_dir)
     X, y = _train_xy(tr_rows, cfg)
     if len(np.unique(y)) < 2:
@@ -274,7 +323,7 @@ def train(train_root, val_root, out, cfg, workers: int = 1, cache_dir=None, n_tr
     for kind in cfg.cascade.ml.train.models:
         t0 = time.perf_counter()
         est = _fit(kind, X, y, cfg)
-        model = {"model": est, "feature_names": list(FEATURE_NAMES)}
+        model = {"model": est, "feature_names": feature_names(cfg)}
         m = evaluate_rows(va_rows, cfg, model, "heuristic_ml")
         m["fit_s"] = time.perf_counter() - t0
         report["val"][f"heuristic_ml_{kind}"] = m
@@ -285,7 +334,8 @@ def train(train_root, val_root, out, cfg, workers: int = 1, cache_dir=None, n_tr
     kind, est, m = best
     out = resolve_path(out)
     classifier.save_model(est, out, {"model_type": kind, "val_rejection": m["rejection"],
-                                     "n_train_scenes": len(tr_rows), "train_root": str(train_root)})
+                                     "n_train_scenes": len(tr_rows), "train_root": str(train_root)},
+                          names=feature_names(cfg))
     size_mb = out.stat().st_size / 1e6
     report.update(best=kind, model_path=str(out), model_mb=size_mb)
     print(f"saved {kind} -> {out} ({size_mb:.1f} MB)")
@@ -311,13 +361,13 @@ def _embed_pairs(rows: List[dict], split_root: Path, pairs: np.ndarray, cfg) -> 
     for k, (ri, _) in enumerate(pairs):
         by_row.setdefault(int(ri), []).append(k)
     for ri, ks in tqdm(sorted(by_row.items()), desc=f"embed {split_root.name}"):
-        img = read_image(split_root / "scenes" / f"{rows[ri]['scene_id']}.jpg")
+        img = read_image(Path(rows[ri].get("root", split_root)) / "scenes" / f"{rows[ri]['scene_id']}.jpg")
         thumbs = [dl_tiebreak.square_thumbnail(img, rows[ri]["quads"][pairs[k][1]], size) for k in ks]
         out[ks] = dl_tiebreak.embed(thumbs, cfg)
     return out
 
 
-def train_dl_head(train_root, val_root, cfg, workers: int = 1, cache_dir=None) -> dict:
+def train_dl_head(train_root, val_root, cfg, workers: int = 1, cache_dir=None, ignore=None) -> dict:
     """Train the stage-3 head on the TRAIN candidates that stage 2 finds ambiguous under
     out-of-fold predictions (stage 2 has seen the train scenes, so its own train predictions are
     overconfident), then compare heuristic_ml vs full (with stage 3) on val."""
@@ -328,9 +378,11 @@ def train_dl_head(train_root, val_root, cfg, workers: int = 1, cache_dir=None) -
     from .dl_tiebreak import DLHead
 
     c = cfg.cascade
-    model = classifier.load_model(resolve_path(c.ml.model_path))
+    model = classifier.load_model(resolve_path(c.ml.model_path), feature_names(cfg))
     kind = model.get("model_type", "hgb")
     tr_rows = build_dataset(train_root, cfg, workers, cache_dir)
+    if ignore:
+        ignore_subtypes(tr_rows, ignore)
     va_rows = build_dataset(val_root, cfg, workers, cache_dir)
     X, y, idx = _train_xy(tr_rows, cfg, with_index=True)
 
@@ -342,7 +394,8 @@ def train_dl_head(train_root, val_root, cfg, workers: int = 1, cache_dir=None) -
     log.info("train: %d ambiguous stage-2 candidates (%d documents) of %d", int(amb.sum()), int(y[amb].sum()), len(y))
     if len(np.unique(y[amb])) < 2:
         raise RuntimeError("ambiguous training set needs both classes")
-    emb = _embed_pairs(tr_rows, Path(train_root), idx[amb], cfg)
+    first = train_root[0] if isinstance(train_root, (list, tuple)) else train_root
+    emb = _embed_pairs(tr_rows, Path(first), idx[amb], cfg)
     lr = make_pipeline(StandardScaler(), LogisticRegression(C=float(c.dl.train.C), class_weight="balanced",
                                                             max_iter=5000, random_state=int(cfg.seed)))
     head = DLHead(lr.fit(DLHead.inputs(emb, p_oof[amb]), y[amb]),
@@ -397,7 +450,7 @@ def train_dl_head(train_root, val_root, cfg, workers: int = 1, cache_dir=None) -
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Train the cascade's ML stage (PLAN A4)")
-    ap.add_argument("--train", default="data/synth/train")
+    ap.add_argument("--train", action="append", default=None, help="repeatable: several training splits")
     ap.add_argument("--val", default="data/synth/val")
     ap.add_argument("--out", default=None, help="default: cascade.ml.model_path")
     ap.add_argument("--workers", type=int, default=1)
@@ -406,14 +459,18 @@ if __name__ == "__main__":
     ap.add_argument("--report", default="results/train_cascade_report.json")
     ap.add_argument("--config", default=None)
     ap.add_argument("--dl-head", action="store_true", help="train the stage-3 DL head (needs the stage-2 model)")
+    ap.add_argument("--ignore-subtypes", default="", help="comma list: candidates on these distractor subtypes are not negatives")
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     c = load_config(a.config)
     cache = resolve_path(a.cache_dir) if a.cache_dir else None
     if a.dl_head:
-        rep = train_dl_head(resolve_path(a.train), resolve_path(a.val), c, a.workers, cache)
+        trains = [resolve_path(t) for t in (a.train or ["data/synth/train"])]
+        rep = train_dl_head(trains if len(trains) > 1 else trains[0], resolve_path(a.val), c, a.workers, cache,
+                            ignore=[t for t in a.ignore_subtypes.split(",") if t])
     else:
-        rep = train(resolve_path(a.train), resolve_path(a.val), a.out or c.cascade.ml.model_path, c,
-                    a.workers, cache, a.n_train)
+        trains = [resolve_path(t) for t in (a.train or ["data/synth/train"])]
+        rep = train(trains if len(trains) > 1 else trains[0], resolve_path(a.val), a.out or c.cascade.ml.model_path, c,
+                    a.workers, cache, a.n_train, ignore=[t for t in a.ignore_subtypes.split(",") if t])
     write_json(resolve_path(a.report), rep)
     print("report ->", resolve_path(a.report))

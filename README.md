@@ -44,6 +44,18 @@ python -m docscan.data.synth --split train --out data/synth/train
 python -m docscan.data.synth --split val --out data/synth/val
 python -m docscan.detect.train_cascade --train data/synth/train --val data/synth/val
 
+# learned document map (models/docseg.pt; candidates.py uses it as an extra edge / region map)
+python -m docscan.detect.train_docseg --train data/synth/train --val data/synth/val --epochs 18 --threads 16
+# hard cases (handwriting, business cards, paper stacks, screens, plastic, light desks): an EXTRA split
+python -m docscan.data.synth --split train --profile hard --out data/synth/train_hard --workers 4
+python -m docscan.data.synth --split val --profile hard --out data/synth/val_hard --workers 4
+# fine-tune the map on both, then retrain the classifier and the DL head on both (repeat --train)
+python -m docscan.detect.train_docseg --train data/synth/train --train data/synth/train_hard --init models/docseg.pt --epochs 8 --lr 1e-3
+python -m docscan.detect.train_cascade --train data/synth/train --train data/synth/train_hard --val data/synth/val --workers 7
+python -m docscan.detect.train_cascade --dl-head --train data/synth/train --train data/synth/train_hard --val data/synth/val --workers 7
+# pages cut by the photo edge: an evaluation split cropped from val
+python -m docscan.data.crop_split --src data/synth/val --out data/synth/val_clip
+
 # MIDV-500 (real ID documents): download, then export real test photos
 python -m docscan.data.midv --download data/raw/midv500
 python -m docscan.data.midv --export-real --out data/midv_real/test
@@ -53,6 +65,12 @@ Datasets go in `data/raw/` (`midv500/`, `dtd/`). Without them the generator stil
 made-up desk textures and no ID cards. Nothing under `data/` or `results/` is committed.
 The classifier in `models/` was trained with both datasets; one trained without MIDV-500 has never
 seen an ID card and rejects most of them, so retrain only with `data/raw/midv500` in place.
+(The `hard` profile drops ID cards when MIDV-500 is missing; the original split still holds them.)
+
+`models/` holds the stage-2 classifier (`cascade_ml.joblib`, gradient boosting on 36 features), the
+DL head (`cascade_dl_head.joblib`), the learned document map (`docseg.pt`, ~6 MB) and the classical
+partner of the `cascade.combine` experiment (off). Parallel workers run OpenCV with 2 threads, not 1:
+OpenCV 4.14's single-threaded `Canny` corrupts the heap on some image sizes.
 
 ## Repo structure
 

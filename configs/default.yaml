@@ -45,6 +45,14 @@ detect:
     max_area_change_weak: 0.5 # area change allowed when a weak side moved (partial outline completed)
   max_outside_frac: 0.08      # drop quads with a corner further outside the scene than this x side
                               # (validate_detections allows 0.10; rebuilt clipped corners can overshoot)
+  frame_completion:           # P5: pages running out of the photo: drop the frame stretch of the outline
+    enabled: false            # and extend the page's own sides to rebuild the corners outside the image.
+                              # OFF: no measurable gain (val_clip F1 0.853 -> 0.851, candidate recall 0.916 both;
+                              # val / closeup / hard within +-0.003). First version (completions inside the NMS)
+                              # cost close-up F1 -0.030: they replaced the plain quads of the same pages.
+    max_growth: 1.6           # completed quad area / visible hull area
+    max_outside_frac: 0.095   # replaces max_outside_frac when on (validate_detections allows < 0.10)
+    max_extra: 10             # completed quads added on top of the max_candidates cap
   min_fallback_solidity: 0.85 # minAreaRect fallback only if hull area / rect area >= this
   grad_block: 15              # edge map (b): adaptive-threshold block size on the morph gradient
   grad_c: -4                  # pixel must exceed the local mean by 4 grey levels
@@ -59,6 +67,13 @@ detect:
     face_h_frac: 0.25         # watershed marker = distance peak standing out by this x the highest peak
     face_max_growth: 1.8      # a covered page's quad may be up to this x its visible region
     face_min_fit: 0.9         # a page region's own quad must fill this much of it
+  learned:                    # P1: learned document maps (detect/docseg.py, trained by detect/train_docseg.py)
+    enabled: true             # missing model file or torch -> warns once, classical maps only
+    model_path: models/docseg.pt
+    input_side: 384           # network input long side (multiples of 32)
+    border_thresh: 0.5        # border probability -> binary edge map (contours + Hough)
+    interior_thresh: 0.5      # interior probability -> page regions
+    hough: true               # also run the Hough quads on the learned border map
   use_hough_fallback: true
   hough:
     rho: 1
@@ -78,6 +93,7 @@ detect:
 cascade:
   mode: full                  # full | heuristic_only | heuristic_ml   (ablation switch)
   features:
+    extended: true            # P3: append EXTRA_NAMES (side contrast, learned-map support); needs a model trained with them
     thumb_side: 128           # edge / texture / colour features (and the DL head input)
     text_thumb_side: 256      # O2: text-likeness features (text lines on small notes are ~5 px at 128)
     ink_block_frac: 0.08      # adaptive-threshold block = this x thumbnail long side (forced odd)
@@ -100,7 +116,10 @@ cascade:
     accept_hi: 0.90           # p >= hi  -> accept
     reject_lo: 0.60           # p <= lo  -> reject ; in between -> ambiguous (stage 3)
     train:
-      models: [rf, svm, hgb]  # all are trained; the best validation F1 is saved
+      models: [hgb]           # (P2) gradient boosting only. rf/svm still selectable for ablations, but with the
+                              # learned-map candidates the rf won val rejection F1 by 0.02 while its probabilities
+                              # collapsed on the 24 real photos (r05 receipt 0.98 -> 0.55, r01 0.95 -> 0.43);
+                              # hgb trained on the same rows kept them (0.95, 0.85). Pick on real behaviour too.
       rf: {n_estimators: 300, max_depth: 18, min_samples_leaf: 3}   # capped depth: file stays < 20 MB
       svm: {C: 10.0, gamma: scale, max_samples: 15000}   # RBF SVC is O(n^2): train on a stratified subsample
       hgb: {learning_rate: 0.05, max_iter: 600, max_leaf_nodes: 31}   # gradient boosting: best val recall
@@ -111,6 +130,29 @@ cascade:
   dedup_container_min_fit: 0.9      # ... if that outline fits a quad this well, and at least as well as
                                      # the piece (two touching pages merged into one outline fit worse)
   dedup_container_score_margin: 0.05 # ... and scores at least the piece's score minus this
+  combine:                    # experiment: network-aware classifier + a classical-feature partner
+    enabled: false            # OFF. max: recovers 2 real docs (r24, r06) but brings back 3 false positives,
+                              # synthetic F1 -0.013 / -0.027 / -0.002 / -0.020 (val / closeup / hard / clip).
+                              # mean: synthetic within noise (+0.009 hard), recovers nothing real, loses r04.
+                              # When only the classical side accepts it is a document 12 times out of 90 (13%).
+    model_path: models/cascade_ml_classical.joblib
+    rule: max                 # max ("either is confident") | mean
+  merge:                      # P4: a document detected in pieces -> the whole document (cascade.merge_pieces)
+    enabled: true
+    max_gap_frac: 0.03        # (a) union of two accepted pieces: at most this x size apart ...
+    max_angle_deg: 8          # ... sides parallel within this (one plane, one document)
+    min_union_fit: 0.9        # ... and their union fills its quad this well
+    score_margin: 0.1         # the union must score >= min(piece scores) - this (and >= final_accept_thresh)
+    container_area_ratio: [1.15, 3.0]   # (b) a rejected outline around an accepted piece ...
+    container_min_contain: 0.9          # ... containing this much of it ...
+    container_min_fit: 0.9              # ... a clean quad ...
+    container_min_score: 0.3            # ... not clearly a non-document ...
+    container_ring_margin: 0.02         # ... with a stronger border in the image than the piece
+    clean_min_fit: 0.9                  # (c) a "clean" accepted document fits its quad at least this well
+    wedge_max_fit: 0.35                 # ... an accepted quad fitting worse than this (a wedge of empty space) ...
+    wedge_min_inside: 0.3               # ... that lies this much on a clean document is dropped
+    piece_max_fit: 0.8                  # ... and any quad fitting worse than this ...
+    piece_min_inside: 0.75              # ... that lies this much on a clean document is dropped
   dl:                         # stage 3: tie-breaker, ambiguous candidates only (STRETCH)
     enabled: true             # val detection F1 0.849 -> 0.863 (95% CI +0.005..+0.024), real MIDV photos
                               # 0.539 -> 0.613; ~+0.09 s/scene. Needs torch + a one-time weight download;
@@ -131,7 +173,7 @@ synth:
   n_distractors: [0, 6]
   doc_long_side_frac: [0.15, 0.45]   # of canvas long side
   distractor_long_side_frac: [0.15, 0.50]
-  long_side_frac_by_subtype: {id: [0.15, 0.30]}   # overrides the ranges above (ID cards are small)
+  long_side_frac_by_subtype: {id: [0.15, 0.30], card: [0.12, 0.25]}   # overrides the ranges above (cards are small)
   doc_subtype_probs: {id: 0.40, note: 0.35, receipt: 0.25}   # id is dropped (renormalised) without MIDV
   distractor_subtype_probs: {blank_paper: 0.30, folder: 0.20, book: 0.20, photo: 0.15, device: 0.15}
   rotation_deg_range: [-45, 45]
@@ -188,6 +230,21 @@ synth:
     dense_page_prob: 0.6        # notes as full printed pages: text runs close to the edges
     dense_page: {note_margin_frac: [[0.03, 0.06], [0.03, 0.06]], note_font_frac: [0.016, 0.026], note_lines: [20, 45]}
 
+  # P2 hard cases. All 0 here so the existing splits regenerate unchanged; the `hard` profile
+  # below turns them on for an EXTRA split (python -m docscan.data.synth --profile hard ...)
+  handwritten_prob: 0.0       # share of notes drawn as handwriting (pseudo-cursive, letters and notes)
+  stack_prob: 0.0             # share of documents lying on a stack of similar sheets (white-on-white)
+  light_desk_prob: 0.0        # share of scenes on a white / very light desk
+  profiles:
+    hard:                     # merged over synth for the extra train / val splits
+      seed_offsets: {train: 30000, val: 40000, test: 50000}
+      sizes: {train: 1500, val: 150, test: 150}
+      doc_subtype_probs: {id: 0.20, note: 0.35, receipt: 0.15, card: 0.30}  # id dropped without MIDV
+      distractor_subtype_probs: {blank_paper: 0.20, folder: 0.10, book: 0.10, photo: 0.15, device: 0.05,
+                                 screen: 0.20, plastic: 0.20}
+      handwritten_prob: 0.5
+      stack_prob: 0.25
+      light_desk_prob: 0.2
   plain_page:                 # simply printed pages: stroke font, large text, often framed (forms)
     prob: {train: 0.2, val: 0.0, test: 0.0}   # share of notes/receipts; val/test unchanged
     font_frac: [0.03, 0.08]   # note glyph height / page height
@@ -226,6 +283,14 @@ rectify:
     min_flip_score: 0.3       # upright-axis pages are turned over only if the ascender cue is below -this
                               # (both chosen on val with the real detector: upright 84.0% -> 88.3%;
                               # IDs 86.8 -> 87.2, notes 83.5 -> 91.8, receipts 80.1 -> 84.9)
+    osd:                      # P7: second opinion when the classical cues are unsure
+      enabled: true           # val upright 87.5% -> 90.5% (notes +2.6, receipts +3.6); val_hard 84.3 -> 85.0
+                              # (receipts +7.7, business cards -3.3: few short lines, OSD confidently wrong;
+                              # min_conf 3.0 did not help them). Cost ~0.4 s / scene (Tesseract on unsure pages)
+      axis_uncertain: 2.0     # row/column line-strength ratio below this = axis unsure
+      flip_uncertain: 0.3     # |ascender score| below this = up/down unsure
+      min_conf: 1.5           # Tesseract OSD orientation confidence needed to follow it
+      receipt_aspect: 2.2     # no OSD answer + axis unsure + this elongated -> long side vertical
 
 illum:
   method: bgsub               # none | bgsub | homomorphic
@@ -247,7 +312,7 @@ illum:
     min_stretch_range: 40
 
 binarize:
-  methods: [otsu, sauvola, niblack, tuned]
+  methods: [otsu, sauvola, niblack, tuned, wolf]
   primary: tuned              # best mean F on held-out DIBCO 2014-19 (83.2 vs Sauvola 82.9, a tie within
                               # the 95% CI) and lowest OCR error on our documents; OCR / gallery use this
   # The parameters below come from a grid search on DIBCO 2009-2013 with bgsub input (the
@@ -255,6 +320,7 @@ binarize:
   # sauvola {25, 0.2}, niblack {25, 0.2}; Niblack's best window is ~ the page size (effectively global).
   sauvola: {window: 35, k: 0.5, r: 128}
   niblack: {window: 1001, k: 1.5}     # skimage convention: T = m - k*s
+  wolf: {window: 25, k: 0.5}          # P6 Wolf & Jolion, tuned on DIBCO 2009-13 (held-out faded F 79.2 vs tuned 64.6)
   tuned:
     scale_mode: text          # fixed: windows / min_component_px in pixels | text: relative to the text height
     windows: [15, 31, 61]     # (fixed) Sauvola windows, px
@@ -266,6 +332,9 @@ binarize:
     min_component_px: 6       # (fixed) ink specks smaller than this are removed
     close_ksize: 0            # closing that repairs broken strokes (< 2 = off); off won on DIBCO, and on
                               # sharp print it merges neighbouring letters
+    faint_max_contrast: 40    # P6: page contrast (99.5th pct of local std) below this -> faint page -> Wolf
+    faint_wolf: {window: 25, k: 0.5}
+    faint_max_ink: 0.25       # ... unless Wolf calls more than this share of the page ink (blank paper noise)
     remove_border_lines: true # drop thin lines along the crop edge (desk / shadow left by rectification)
     border_line_max_thick_frac: 0.01
     border_line_min_len_frac: 0.3

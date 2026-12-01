@@ -114,6 +114,15 @@ def load_dibco(item: DibcoItem) -> Tuple[np.ndarray, np.ndarray]:
     return gray, gt
 
 
+def fade_ink(gray: np.ndarray, rng: np.random.Generator, strength: float = 1.0) -> np.ndarray:
+    """Faded print (an old thermal receipt): ink contrast cut to 25-40% (60-75% gone at strength 1),
+    a light blur and sensor noise. The ground truth is unchanged."""
+    keep = 1.0 - (0.6 + 0.15 * rng.random()) * float(np.clip(strength, 0.0, 1.0))
+    g = 255.0 - (255.0 - gray.astype(np.float32)) * keep
+    g = cv2.GaussianBlur(g, (0, 0), 0.7) + rng.normal(0, 3.0, g.shape).astype(np.float32)
+    return np.clip(g, 0, 255).astype(np.uint8)
+
+
 def degrade_illumination(gray: np.ndarray, rng: np.random.Generator, severity: float = 1.0) -> np.ndarray:
     """Multiply the page by a smooth lighting field: a linear gradient, one or two dark blobs
     and one blurred hard-edged cast shadow. severity in [0, 1] sets how dark the darkest spot

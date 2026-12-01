@@ -19,6 +19,7 @@ a multiple of 90 degrees. Two classical cues decide:
 from __future__ import annotations
 
 import dataclasses
+from typing import Optional
 
 import cv2
 import numpy as np
@@ -88,8 +89,49 @@ def estimate_upright_k(gray: np.ndarray, cfg) -> int:
     k0 = 1 if cols > float(o.min_axis_ratio) * rows else 0
     a = ascender_score(np.rot90(ink, k0))
     if k0 == 0:  # most pages already come out upright: turn over only on strong evidence
-        return 2 if a < -float(o.min_flip_score) else 0
-    return 1 if a >= 0 else 3  # sideways: no prior between the two directions
+        k = 2 if a < -float(o.min_flip_score) else 0
+    else:
+        k = 1 if a >= 0 else 3  # sideways: no prior between the two directions
+    oc = o.get("osd")
+    if oc is not None and bool(oc.enabled):
+        ratio = max(rows, cols) / max(min(rows, cols), 1e-6)
+        if ratio < float(oc.axis_uncertain) or abs(a) < float(oc.flip_uncertain):
+            k = _second_opinion(gray, k, ratio < float(oc.axis_uncertain), oc)
+    return k
+
+
+def osd_rotation(gray: np.ndarray, min_conf: float) -> Optional[int]:
+    """Quarter turns (np.rot90 k) that Tesseract's orientation detection (OSD, character shapes of
+    any script it knows) says make the page upright; None if Tesseract is missing, finds too few
+    characters, or is less confident than `min_conf`."""
+    try:
+        import pytesseract
+        from pytesseract import Output
+        h, w = gray.shape[:2]
+        s = min(1.0, 2000 / max(h, w))
+        g = cv2.resize(gray, (max(1, int(w * s)), max(1, int(h * s))), interpolation=cv2.INTER_AREA) if s < 1 else gray
+        r = pytesseract.image_to_osd(g, config="--psm 0 -c min_characters_to_try=12", output_type=Output.DICT)
+    except Exception:  # not installed, too little text ("Too few characters"), timeouts
+        return None
+    if float(r.get("orientation_conf", 0.0)) < min_conf:
+        return None
+    return (-(int(r.get("rotate", 0)) // 90)) % 4  # 'rotate' = degrees CLOCKWISE; np.rot90 turns counter-clockwise
+
+
+def _second_opinion(gray: np.ndarray, k: int, axis_unsure: bool, oc) -> int:
+    """P7: the classical cues are unsure. Ask Tesseract OSD; without an answer, a page much longer
+    than wide is a receipt (or a ticket strip) whose text runs across the short side, so its long
+    side should end up vertical."""
+    ko = osd_rotation(gray, float(oc.min_conf))
+    if ko is not None:
+        return ko
+    if axis_unsure:
+        h, w = gray.shape[:2]
+        if max(h, w) / max(min(h, w), 1) >= float(oc.receipt_aspect):
+            upright_tall = (k % 2 == 0) == (h > w)  # after k quarter turns, is the long side vertical?
+            if not upright_tall:
+                return (k + 1) % 4
+    return k
 
 
 def _rot90_matrix(k: int, h: int, w: int) -> np.ndarray:

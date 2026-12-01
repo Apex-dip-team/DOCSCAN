@@ -58,7 +58,7 @@ def _deep_set(d: Dict[str, Any], dotted: str, value: Any) -> None:
 
 
 def load_config(path: Optional[str] = None, overrides: Optional[Dict[str, Any]] = None) -> Config:
-    with open(path or _DEFAULT, "r") as f:
+    with open(path or _DEFAULT) as f:
         raw = yaml.safe_load(f)
     for dotted, value in (overrides or {}).items():
         _deep_set(raw, dotted, value)
