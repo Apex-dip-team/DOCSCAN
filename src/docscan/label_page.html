@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>docscan labels</title>
+<style>
+  :root { --bg:#f4f4f2; --panel:#fff; --ink:#1d1d1f; --muted:#6b6b70; --line:#d9d9de; --accent:#0a7d32;
+          --warn:#b3261e; --sel:#e7f3ec; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#17171a; --panel:#222226; --ink:#ececf0; --muted:#9a9aa2; --line:#38383f; --accent:#3ccf6e;
+            --warn:#ff6b60; --sel:#1f3327; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.4 system-ui, sans-serif; background:var(--bg); color:var(--ink);
+         display:grid; grid-template-columns:220px 1fr 280px; height:100vh; }
+  #list { overflow:auto; border-right:1px solid var(--line); background:var(--panel); }
+  #list .item { display:flex; gap:8px; align-items:center; padding:6px 8px; cursor:pointer; border-bottom:1px solid var(--line); }
+  #list .item.cur { background:var(--sel); }
+  #list img { width:56px; height:56px; object-fit:contain; background:#888; }
+  #list .name { font-size:12px; word-break:break-all; }
+  #list .done { color:var(--accent); font-weight:600; font-size:12px; }
+  #stage { position:relative; overflow:hidden; display:flex; align-items:center; justify-content:center; }
+  #cv { cursor:crosshair; max-width:100%; max-height:100%; }
+  #loupe { position:absolute; width:150px; height:150px; border:2px solid var(--accent); border-radius:50%;
+           pointer-events:none; display:none; background:#000; }
+  #side { padding:12px; overflow:auto; background:var(--panel); border-left:1px solid var(--line); }
+  h1 { font-size:15px; margin:0 0 4px; } .muted { color:var(--muted); font-size:12px; }
+  button { font:inherit; padding:6px 10px; margin:2px 0; border:1px solid var(--line); border-radius:6px;
+           background:var(--bg); color:var(--ink); cursor:pointer; width:100%; }
+  button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+  .page { border:1px solid var(--line); border-radius:6px; padding:6px; margin:6px 0; }
+  .page.active { border-color:var(--accent); }
+  select { font:inherit; width:100%; margin:2px 0; background:var(--bg); color:var(--ink); border:1px solid var(--line); }
+  #msg { margin-top:8px; font-size:12px; min-height:2em; } #msg.err { color:var(--warn); }
+  kbd { border:1px solid var(--line); border-radius:3px; padding:0 3px; font-size:11px; }
+</style>
+</head>
+<body>
+<div id="list"></div>
+<div id="stage"><canvas id="cv"></canvas><canvas id="loupe" width="150" height="150"></canvas></div>
+<div id="side">
+  <h1 id="title">loading…</h1>
+  <div class="muted" id="status"></div>
+  <p class="muted">Click the 4 corners of each page, starting at the top-left <b>of the text</b>, then clockwise.
+     Corners outside the photo: click past the edge (the grey margin).</p>
+  <div id="pages"></div>
+  <button id="newpage">+ another page <kbd>N</kbd></button>
+  <button id="undo">undo last corner <kbd>Backspace</kbd></button>
+  <button class="primary" id="save">save &amp; next <kbd>Enter</kbd></button>
+  <button id="empty">no documents in this photo &amp; next</button>
+  <button id="clear">clear labels of this photo</button>
+  <div id="msg"></div>
+  <p class="muted">Visibility: <b>full</b>, <b>most</b> (at least half visible), <b>little</b> (less than half:
+     optional, neither a miss nor a false positive).</p>
+</div>
+<script>
+const SUBTYPES = ["note", "receipt", "id", "card"], VIS = ["full", "most", "little"], MARGIN = 0.12;
+const cv = document.getElementById("cv"), ctx = cv.getContext("2d");
+const loupe = document.getElementById("loupe"), lctx = loupe.getContext("2d");
+let photos = [], cur = -1, img = null, pages = [], active = 0, scale = 1, off = 0;
+
+function msg(t, err) { const m = document.getElementById("msg"); m.textContent = t || ""; m.className = err ? "err" : ""; }
+
+async function loadList() {
+  const r = await (await fetch("/api/photos")).json();
+  photos = r.photos;
+  document.getElementById("status").textContent = r.out;
+  renderList();
+}
+function renderList() {
+  const el = document.getElementById("list"); el.innerHTML = "";
+  photos.forEach((p, i) => {
+    const d = document.createElement("div"); d.className = "item" + (i === cur ? " cur" : "");
+    d.innerHTML = `<img loading="lazy" src="/thumb/${p.id}"><div><div class="name">${p.name}</div>` +
+      `<div class="done">${p.done ? (p.n_pages ? p.n_pages + " page(s)" : "no documents") : ""}</div></div>`;
+    d.onclick = () => open(i); el.appendChild(d);
+  });
+}
+async function open(i) {
+  cur = i; const p = photos[i]; renderList(); msg("");
+  document.getElementById("title").textContent = p.name;
+  img = null; pages = [];
+  const im = new Image();
+  await new Promise((res, rej) => { im.onload = res; im.onerror = () => rej(new Error("cannot load photo")); im.src = "/img/" + p.id; });
+  img = im;
+  const lab = (await (await fetch("/labels/" + p.id)).json()).labels;
+  pages = lab && lab.pages.length ? lab.pages.map(q => ({corners: q.corners, subtype: q.subtype, visibility: q.visibility}))
+                                  : [{corners: [], subtype: "note", visibility: "full"}];
+  if (lab && lab.empty) msg("saved as: no documents");
+  active = pages.length - 1; layout(); draw(); renderPages();
+}
+function layout() {
+  const st = document.getElementById("stage"), m = MARGIN;
+  const W = img.width * (1 + 2 * m), H = img.height * (1 + 2 * m);
+  scale = Math.min(st.clientWidth / W, st.clientHeight / H);
+  cv.width = Math.round(W * scale); cv.height = Math.round(H * scale); off = m;
+}
+const toCanvas = (x, y) => [(x + off * img.width) * scale, (y + off * img.height) * scale];
+const toPhoto = (cx, cy) => [cx / scale - off * img.width, cy / scale - off * img.height];
+function draw() {
+  ctx.fillStyle = "#777"; ctx.fillRect(0, 0, cv.width, cv.height);
+  const [x0, y0] = toCanvas(0, 0); ctx.drawImage(img, x0, y0, img.width * scale, img.height * scale);
+  pages.forEach((pg, k) => {
+    const col = k === active ? "#00e05a" : "#ffd400";
+    ctx.strokeStyle = col; ctx.fillStyle = col; ctx.lineWidth = 2;
+    const pts = pg.corners.map(c => toCanvas(c[0], c[1]));
+    ctx.beginPath(); pts.forEach((p, j) => j ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]));
+    if (pts.length === 4) ctx.closePath(); ctx.stroke();
+    pts.forEach((p, j) => { ctx.beginPath(); ctx.arc(p[0], p[1], j === 0 ? 6 : 4, 0, 7); ctx.fill(); });
+    if (pts.length) { ctx.font = "bold 14px system-ui"; ctx.fillText(String(k + 1), pts[0][0] + 8, pts[0][1] - 8); }
+  });
+}
+function renderPages() {
+  const el = document.getElementById("pages"); el.innerHTML = "";
+  pages.forEach((pg, k) => {
+    const d = document.createElement("div"); d.className = "page" + (k === active ? " active" : "");
+    d.innerHTML = `<b>page ${k + 1}</b> <span class="muted">${pg.corners.length}/4 corners</span>
+      <select data-f="subtype">${SUBTYPES.map(s => `<option ${s === pg.subtype ? "selected" : ""}>${s}</option>`).join("")}</select>
+      <select data-f="visibility">${VIS.map(s => `<option ${s === pg.visibility ? "selected" : ""}>${s}</option>`).join("")}</select>
+      <button data-del>delete page</button>`;
+    d.onclick = e => { if (e.target.tagName !== "SELECT") { active = k; draw(); renderPages(); } };
+    d.querySelectorAll("select").forEach(s => s.onchange = () => { pg[s.dataset.f] = s.value; });
+    d.querySelector("[data-del]").onclick = e => { e.stopPropagation(); pages.splice(k, 1);
+      if (!pages.length) pages.push({corners: [], subtype: "note", visibility: "full"});
+      active = Math.min(active, pages.length - 1); draw(); renderPages(); };
+    el.appendChild(d);
+  });
+}
+cv.addEventListener("click", e => {
+  if (!img || !pages.length) return;   // photo or its labels still loading
+  const r = cv.getBoundingClientRect(), cx = (e.clientX - r.left) * cv.width / r.width, cy = (e.clientY - r.top) * cv.height / r.height;
+  let pg = pages[active];
+  if (pg.corners.length === 4) { pages.push({corners: [], subtype: pg.subtype, visibility: "full"}); active = pages.length - 1; pg = pages[active]; }
+  const [x, y] = toPhoto(cx, cy); pg.corners.push([Math.round(x * 10) / 10, Math.round(y * 10) / 10]);
+  draw(); renderPages();
+});
+cv.addEventListener("mousemove", e => {   // 4x loupe for precise corners
+  if (!img || !pages.length) return;
+  const r = cv.getBoundingClientRect(), cx = (e.clientX - r.left) * cv.width / r.width, cy = (e.clientY - r.top) * cv.height / r.height;
+  const [x, y] = toPhoto(cx, cy), z = 4 * scale, s = 150 / z;
+  lctx.fillStyle = "#777"; lctx.fillRect(0, 0, 150, 150);
+  lctx.drawImage(img, x - s / 2, y - s / 2, s, s, 0, 0, 150, 150);
+  lctx.strokeStyle = "#ff0040"; lctx.beginPath(); lctx.moveTo(75, 0); lctx.lineTo(75, 150); lctx.moveTo(0, 75); lctx.lineTo(150, 75); lctx.stroke();
+  const st = document.getElementById("stage").getBoundingClientRect();
+  loupe.style.display = "block"; loupe.style.left = (e.clientX - st.left + 20) + "px"; loupe.style.top = (e.clientY - st.top + 20) + "px";
+});
+cv.addEventListener("mouseleave", () => loupe.style.display = "none");
+function undo() { const pg = pages[active]; if (pg.corners.length) pg.corners.pop();
+  else if (pages.length > 1) { pages.splice(active, 1); active = pages.length - 1; } draw(); renderPages(); }
+function newPage() { pages.push({corners: [], subtype: "note", visibility: "full"}); active = pages.length - 1; draw(); renderPages(); }
+async function post(body) {
+  const r = await fetch("/labels/" + photos[cur].id, {method: "POST", body: JSON.stringify(body)});
+  const j = await r.json(); if (!j.ok) { msg(j.error, true); return false; }
+  const p = photos[cur]; p.done = !!j.saved; p.n_pages = j.saved ? j.saved.n_pages : 0; return true;
+}
+async function save() {
+  const full = pages.filter(p => p.corners.length === 4), partial = pages.filter(p => p.corners.length && p.corners.length < 4);
+  if (partial.length) return msg("a page has fewer than 4 corners: finish it or delete it", true);
+  if (!full.length) return msg("no page labelled: use 'no documents' if the photo has none", true);
+  if (await post({pages: full})) next();
+}
+async function saveEmpty() { if (await post({pages: [], empty: true})) next(); }
+async function clearLabels() { if (await post({pages: []})) { renderList(); open(cur); msg("labels removed"); } }
+function next() { renderList(); const n = photos.findIndex((p, i) => i > cur && !p.done);
+  open(n >= 0 ? n : Math.min(cur + 1, photos.length - 1)); }
+document.getElementById("undo").onclick = undo;
+document.getElementById("newpage").onclick = newPage;
+document.getElementById("save").onclick = save;
+document.getElementById("empty").onclick = saveEmpty;
+document.getElementById("clear").onclick = clearLabels;
+document.addEventListener("keydown", e => {
+  if (e.target.tagName === "SELECT") return;
+  if (e.key === "Backspace") { e.preventDefault(); undo(); }
+  else if (e.key === "Enter") save();
+  else if (e.key === "n" || e.key === "N") newPage();
+});
+window.addEventListener("resize", () => { if (img) { layout(); draw(); } });
+loadList().then(() => open(Math.max(0, photos.findIndex(p => !p.done))));
+</script>
+</body>
+</html>
