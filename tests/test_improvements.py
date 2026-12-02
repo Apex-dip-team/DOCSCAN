@@ -27,6 +27,49 @@ def test_render_targets_respect_z_order():
     assert not border[45, 89]          # folder edge away from any document is not
 
 
+def test_docseg_input_size_keeps_4_3_and_enlarges_wide_photos():
+    from docscan.detect.docseg import input_size
+    assert input_size(1600, 1200, 384) == input_size(1600, 1200, 384, 288, 768) == (384, 288)
+    assert input_size(1000, 750, 384, 288, 768) == (384, 288)          # the search copy of a 4:3 photo
+    assert input_size(1000, 1000, 384, 288, 768) == (384, 384)         # squarer: unchanged
+    assert input_size(1000, 461, 384) == (384, 192)                     # 20:9 phone photo, long-side rule
+    assert input_size(1000, 461, 384, 288, 768) == (640, 288)          # ... short side kept at 288
+    assert input_size(461, 1000, 384, 288, 768) == (288, 640)          # portrait
+    assert input_size(1000, 250, 384, 288, 768) == (768, 192)          # 4:1 strip: long side capped
+
+
+def test_wide_photo_uses_the_enlarged_map_only_if_it_sees_more_pages(monkeypatch):
+    from docscan.config import load_config
+    from docscan.detect import docseg
+    cfg = load_config()
+    plain = (np.zeros((461, 1000), np.float32), np.zeros((461, 1000), np.float32))
+    big = (np.ones((461, 1000), np.float32), np.zeros((461, 1000), np.float32))
+    sizes = []
+
+    def fake_run(net, img, size):
+        sizes.append(size)
+        return plain if size == (384, 192) else big
+
+    monkeypatch.setattr(docseg, "get_model", lambda cfg: "net")
+    monkeypatch.setattr(docseg, "_run", fake_run)
+    wide = np.zeros((461, 1000, 3), np.uint8)   # a 20:9 phone photo's search copy
+    from docscan.detect.map_quads import MapPage
+    page = lambda x, sure: MapPage(0, np.float32([[x, 10], [x + 100, 10], [x + 100, 200], [x, 200]]), 0.97, 1.9e4, sure)
+    cases = (([], [page(0, True), page(300, True)], big),             # plain sees nothing, enlarged two pages
+             ([page(0, False)], [page(0, True), page(300, True)], big),
+             ([page(0, True)], [page(0, True)], plain),                # no more sure pages: plain
+             ([page(0, False), page(600, False)], [page(0, True)], plain))   # enlarged lost a page: plain
+    for pages_plain, pages_big, chosen in cases:
+        monkeypatch.setattr(docseg, "_pages", lambda maps, cfg, a=pages_plain, b=pages_big: b if maps is big else a)
+        docseg._MAPS.clear()
+        assert docseg.predict_maps(wide, cfg) is chosen
+    sizes.clear()
+    docseg._MAPS.clear()
+    docseg.predict_maps(np.zeros((750, 1000, 3), np.uint8), cfg)   # 4:3: the plain size only
+    assert sizes == [(384, 288)]
+    docseg._MAPS.clear()
+
+
 def test_docseg_net_shapes():
     torch = pytest.importorskip("torch")
     from docscan.detect.docseg import _build_net, input_size

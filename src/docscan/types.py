@@ -37,7 +37,7 @@ CONTRACT_VERSION = "1.1"
 Quad = np.ndarray  # alias, see conventions above
 
 # Allowed string values (validated in docscan.validate)
-SOURCES = ("contour", "hough", "overlap_resolved")
+SOURCES = ("contour", "hough", "overlap_resolved", "map")   # map: P8, a page region of the learned map
 DECIDERS = ("heuristic", "ml", "dl")
 BINARIZE_METHODS = ("otsu", "sauvola", "niblack", "tuned", "wolf")   # wolf: P6
 ILLUM_METHODS = ("none", "bgsub", "homomorphic")
@@ -56,7 +56,7 @@ class Candidate:
     cand_id: int
     quad: Quad                       # (4,2) float32, ordered, full-res coords
     contour: Optional[np.ndarray]    # (N,1,2) int32 full-res OpenCV contour, or None
-    source: str                      # "contour" | "hough" | "overlap_resolved" (split proposals, v1.1)
+    source: str                      # "contour" | "hough" | "overlap_resolved" (split proposals, v1.1) | "map" (P8)
     area: float                      # polygon area of quad, px^2, full-res
     quad_fit: float = 1.0            # contour_area / quad_area, clipped to [0,1].
                                      # ~1.0 = clean rectangle; low = ragged / merged / occluded

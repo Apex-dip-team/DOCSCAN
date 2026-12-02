@@ -32,6 +32,19 @@ MODES = ("full", "heuristic_only", "heuristic_ml")
 
 
 _PARTNER: dict = {}
+_QUALITY: dict = {}
+
+
+def _quality_model(cfg):
+    """The fit-quality regressor (predicts each quad's IoU with its document), or None."""
+    import joblib
+    from ..config import resolve_path
+    path = resolve_path(cfg.cascade.quality.model_path)
+    key = (str(path), path.stat().st_mtime if path.exists() else 0)
+    if key not in _QUALITY:
+        _QUALITY.clear()
+        _QUALITY[key] = joblib.load(path) if path.exists() else None
+    return _QUALITY[key]
 
 
 def _partner_model(cfg):
@@ -74,8 +87,22 @@ def _is_piece_of(piece: Detection, container: Detection, cfg) -> bool:
     return _intersection_area(small, big) / a_s > float(c.dedup_containment)
 
 
+def _map_trusted(source: str, quad_fit: float, features: Optional[np.ndarray], cfg) -> bool:
+    """P8 (cascade.map_trust): a page the learned map is sure of (map_quads.is_confident: its
+    quad_fit is the region fit, learned_interior the map's mean inside the quad)."""
+    mt = getattr(cfg.cascade, "map_trust", None)
+    if source != "map" or mt is None or not bool(mt.enabled) or features is None:
+        return False
+    names = feature_names(cfg)
+    if "learned_interior" not in names or len(features) <= names.index("learned_interior"):
+        return False
+    from .map_quads import is_confident
+    return is_confident(quad_fit, float(features[names.index("learned_interior")]), cfg)
+
+
 def decide(cands: Sequence[Candidate], feats: np.ndarray, cfg, model: Optional[dict],
-           dl_fn: Optional[Callable[[List[int], np.ndarray], np.ndarray]] = None) -> List[Detection]:
+           dl_fn: Optional[Callable[[List[int], np.ndarray], np.ndarray]] = None,
+           fit: Optional[np.ndarray] = None) -> List[Detection]:
     """Cascade decisions for candidates whose feature rows are given (no image needed, so the
     trainer can replay the cascade on cached features). `model` None -> heuristic stage only.
     `dl_fn(indices, p_ml)` -> P(document) for the ambiguous candidates (stage 3), or None."""
@@ -100,6 +127,10 @@ def decide(cands: Sequence[Candidate], feats: np.ndarray, cfg, model: Optional[d
                 q = classifier.predict_proba_batch(partner, feats[survivors][:, :n])
                 p[survivors] = np.maximum(p[survivors], q) if cb.rule == "max" else 0.5 * (p[survivors] + q)
     ambiguous = [i for i in survivors if c.ml.reject_lo < p[i] < c.ml.accept_hi] if use_ml else []
+    # P8: a page the learned map is sure of, which stage 2 leans towards accepting, is accepted; the
+    # DL tie-breaker is not asked (it leans towards rejecting true documents)
+    trusted = {i for i in ambiguous if _map_trusted(cands[i].source, cands[i].quad_fit, feats[i], cfg)}
+    ambiguous = [i for i in ambiguous if i not in trusted]
     p_dl = {}
     if ambiguous and mode == "full" and c.dl.enabled and dl_fn is not None:
         p_dl = dict(zip(ambiguous, (float(v) for v in dl_fn(ambiguous, p[ambiguous]))))
@@ -113,7 +144,7 @@ def decide(cands: Sequence[Candidate], feats: np.ndarray, cfg, model: Optional[d
             score, accepted, by = 1.0, True, "heuristic"
         else:
             score, by = float(p[i]), "ml"
-            if score >= c.ml.accept_hi:
+            if score >= c.ml.accept_hi or i in trusted:
                 accepted = True
             elif score <= c.ml.reject_lo:
                 accepted = False
@@ -138,14 +169,38 @@ def decide(cands: Sequence[Candidate], feats: np.ndarray, cfg, model: Optional[d
     # about as high. A poorly fitting container is usually two touching pages merged into one
     # outline, and then the "piece" is a real page. Measured: most cards lost to dedup on the
     # real-photo dev set were beaten by such a piece.
-    acc = sorted((d for d in dets if d.accepted), key=lambda d: (-d.score, -d.quad_fit, -quad_area(d.quad)))
+    qc = getattr(c, "quality", None)
+    use_fit = fit is not None and qc is not None and bool(qc.enabled)
+    first_acc = [d for d in dets if d.accepted]
+    if use_fit:
+        # fit-quality selection: the duplicate contest is decided by the predicted IoU of each quad
+        # with its document, not by P(document). Quads the classifier rejected but did not rule out
+        # (score >= quality.min_score) may compete, but only against an accepted quad of the same
+        # spot (IoU >= quality.link_iou): nothing new is detected, a sloppy quad can be replaced.
+        for d, q in zip(dets, fit):
+            d._fit = float(q)
+        acc0 = [d for d in dets if d.accepted]
+        for i, d in enumerate(dets):
+            if (not d.accepted and reasons[i] is None and d.score >= float(qc.min_score)
+                    and any(quad_iou(d.quad, a.quad) >= float(qc.link_iou) for a in acc0)):
+                d.accepted = True
+        if str(qc.get("rank", "fit")) == "fit_x_score":
+            acc = sorted((d for d in dets if d.accepted), key=lambda d: (-d._fit * d.score, -quad_area(d.quad)))
+        else:
+            acc = sorted((d for d in dets if d.accepted), key=lambda d: (-d._fit, -d.score, -quad_area(d.quad)))
+    else:
+        acc = sorted((d for d in dets if d.accepted), key=lambda d: (-d.score, -d.quad_fit, -quad_area(d.quad)))
     keep_container = bool(getattr(c, "dedup_keep_container", False))
     kept: List[Detection] = []
     for d in acc:
         dups = [k for k in kept if is_duplicate(d.quad, k.quad, cfg)]
         if not dups:
             kept.append(d)
-        elif keep_container and all(_is_piece_of(k, d, cfg) for k in dups):
+        elif keep_container and all(_is_piece_of(k, d, cfg) for k in dups) and \
+                (not use_fit or all(d._fit >= k._fit for k in dups)):
+            # (with fit quality) a bigger outline replaces a piece only if it is predicted to fit its
+            # document at least as well: a sloppy outline spanning a page and its neighbour contains
+            # the page too, and used to win here (the largest source of misses on synthetic val)
             for k in dups:
                 k.accepted = False
             # by identity: Detection's dataclass __eq__ compares numpy arrays and would raise
@@ -153,6 +208,14 @@ def decide(cands: Sequence[Candidate], feats: np.ndarray, cfg, model: Optional[d
             kept.append(d)
         else:
             d.accepted = False
+
+    if use_fit:
+        # a quad brought into the contest from the rejected ones may only REPLACE an accepted quad
+        # of the same document, never become an extra detection
+        for d in dets:
+            if d.accepted and not any(d is a for a in first_acc):
+                if not any((not a.accepted) and is_duplicate(d.quad, a.quad, cfg) for a in first_acc):
+                    d.accepted = False
 
     dets.sort(key=lambda d: (not d.accepted, -quad_area(d.quad)))
     for i, d in enumerate(dets):
@@ -231,6 +294,8 @@ def merge_pieces(scene: np.ndarray, dets: List[Detection], cfg, model, ctx=None)
     acc = [d for d in dets if d.accepted]
     # (b) containers that were rejected
     for d in list(acc):
+        if _map_trusted(d.source, d.quad_fit, d.features, cfg):
+            continue  # P8: the map has this page whole; a larger outline around it is not "the rest of it"
         best = None
         for c in dets:
             if c.accepted or c is d or c.features is None or d.features is None:
@@ -244,6 +309,8 @@ def merge_pieces(scene: np.ndarray, dets: List[Detection], cfg, model, ctx=None)
                 continue
             if c.features[ring_i] < d.features[ring_i] + float(mc.container_ring_margin):
                 continue
+            if hasattr(c, "_fit") and hasattr(d, "_fit") and c._fit < d._fit:
+                continue  # (with fit quality) the container must be predicted to fit at least as well
             if any(k is not d and k.accepted and is_duplicate(c.quad, k.quad, cfg) for k in dets):
                 continue
             if best is None or c.score > best.score:
@@ -264,6 +331,8 @@ def merge_pieces(scene: np.ndarray, dets: List[Detection], cfg, model, ctx=None)
                 continue
             if is_duplicate(a.quad, b.quad, cfg):
                 continue
+            if _map_trusted(a.source, a.quad_fit, a.features, cfg) and _map_trusted(b.source, b.quad_fit, b.features, cfg):
+                continue  # P8: two pages the map is sure of are two pages (it found the border between them)
             u = _union_quad(a.quad, b.quad)
             if u is None or u[1] < float(mc.min_union_fit):
                 continue
@@ -313,7 +382,13 @@ def run_cascade(scene: np.ndarray, cands: Sequence[Candidate], cfg, model="auto"
             def dl_fn(idx, p_ml):
                 thumbs = [dl_tiebreak.square_thumbnail(scene, cands[i].quad, size) for i in idx]
                 return head.predict_proba(thumbs, cfg, p_ml)
-    dets = decide(cands, feats, cfg, model, dl_fn)
+    fit = None
+    qc = getattr(cfg.cascade, "quality", None)
+    if qc is not None and bool(qc.enabled):
+        qm = _quality_model(cfg)
+        if qm is not None:
+            fit = qm["model"].predict(np.asarray(feats, np.float32)[:, :len(qm["feature_names"])])
+    dets = decide(cands, feats, cfg, model, dl_fn, fit)
     mc = getattr(cfg.cascade, "merge", None)
     if mc is not None and bool(mc.enabled) and model is not None and sum(d.accepted for d in dets) >= 1:
         dets = merge_pieces(scene, dets, cfg, model, ctx)

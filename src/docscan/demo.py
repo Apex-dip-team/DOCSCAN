@@ -34,6 +34,7 @@ from .config import load_config, resolve_path
 from .geometry import order_quad
 from .io_utils import read_image, read_json
 from .pipeline import process_scene
+from .detect.features import feature_names
 from .quality import page_hints, page_quality, photo_hints, white_background_hint
 from . import collect, label
 from .types import Detection
@@ -114,7 +115,7 @@ def scan_bytes(data: bytes, cfg, quads: Optional[list] = None) -> Dict:
                                     **{f"bin_{m}": _data_url(b.binary, png=True) for m, b in bins.items()}}})
 
         res = process_scene(photo, cfg, Path(tmp) / "out", detections_override=override,
-                            save_images=False, on_doc=keep)
+                            save_images=False, on_doc=keep, save_features=True)
         meta = read_json(Path(res.out_dir) / "result.json")
         doc_times = {r.det_id: r.timings_s for r in res.docs}
         sx, sy = meta["scene_scale"]
@@ -125,6 +126,7 @@ def scan_bytes(data: bytes, cfg, quads: Optional[list] = None) -> Dict:
     by_id = {d["det_id"]: d for d in dets}
     for doc in docs:
         doc.update({k: by_id[doc["det_id"]][k] for k in ("quad", "score", "decided_by", "source")})
+        doc["timings"] = {k: round(v, 3) for k, v in doc_times.get(doc["det_id"], {}).items()}
     docs.sort(key=lambda doc: (doc["quad"][0][1], doc["quad"][0][0]))   # reading order, roughly
     hints = photo_hints(w, h)
     if not docs and quads is None:
@@ -143,14 +145,37 @@ def scan_bytes(data: bytes, cfg, quads: Optional[list] = None) -> Dict:
     return {"ok": True, "mode": "manual" if quads is not None else "auto",
             "photo": {"w": w, "h": h}, "preview": _data_url(preview), "preview_scale": s,
             "n_candidates": res.n_candidates, "n_accepted": res.n_accepted,
-            "detections": [{k: d[k] for k in ("det_id", "quad", "score", "accepted", "decided_by", "source")}
-                           for d in dets],
+            "detections": [{**{k: d[k] for k in ("det_id", "quad", "score", "accepted", "decided_by", "source", "quad_fit")},
+                            "features": [round(v, 4) for v in d.get("features", [])]} for d in dets],
+            "feature_names": list(feature_names(cfg)) if quads is None else [],
             "docs": docs, "binarize_methods": list(cfg.binarize.methods),
             "primary_method": primary, "hints": hints, "binarize_params": _binarize_params(cfg),
             "timings": {k: round(v, 3) for k, v in stages.items()},
             "thresholds": {"reject_lo": float(cfg.cascade.ml.reject_lo), "accept_hi": float(cfg.cascade.ml.accept_hi),
-                           "dl_accept": float(cfg.cascade.dl.accept_thresh)},
+                           "dl_accept": float(cfg.cascade.dl.accept_thresh),
+                           "map_trust": bool(getattr(getattr(cfg.cascade, "map_trust", None), "enabled", False))},
             "time_s": round(res.timings_s["total"], 2)}
+
+
+_REGION_COLORS = np.array([(26, 140, 255), (240, 201, 76), (160, 214, 6), (111, 71, 239), (102, 209, 255),
+                           (229, 93, 155), (249, 187, 0), (181, 91, 241)], np.uint8)   # BGR; the first is the page's orange
+
+
+def _regions_image(small: np.ndarray, interior: np.ndarray, border: np.ndarray, cfg) -> Dict:
+    """The learned map read as separate pages (detect/map_quads.py): each page region in its own
+    colour, with the four-sided outline fitted to it."""
+    from .detect.map_quads import map_candidates
+    _, pages, labels = map_candidates(interior, border, cfg)
+    over = (small * 0.45).astype(np.uint8)
+    for k, p in enumerate(pages):
+        m = labels == p.label
+        over[m] = (0.45 * small[m] + 0.55 * _REGION_COLORS[k % len(_REGION_COLORS)]).astype(np.uint8)
+    lw = max(2, int(round(max(small.shape[:2]) / 300)))
+    for k, p in enumerate(pages):
+        q = np.round(p.quad).astype(np.int32).reshape(-1, 1, 2)
+        cv2.polylines(over, [q], True, (255, 255, 255), lw + 2, cv2.LINE_AA)
+        cv2.polylines(over, [q], True, tuple(int(v) for v in _REGION_COLORS[k % len(_REGION_COLORS)]), lw, cv2.LINE_AA)
+    return {"image": _data_url(over), "n": len(pages), "n_confident": sum(p.confident for p in pages)}
 
 
 def explain_bytes(data: bytes, cfg) -> Dict:
@@ -178,6 +203,9 @@ def explain_bytes(data: bytes, cfg) -> Dict:
             over = (small * (1 - a) + heat * a).astype(np.uint8)
             over[border >= float(d.learned.border_thresh)] = (255, 255, 255)
             learned = {"image": _data_url(over), "time_s": round(time.perf_counter() - t, 3)}
+            mq = getattr(d.learned, "map_quads", None)
+            if mq is not None and bool(mq.enabled):
+                learned["regions"] = _regions_image(small, interior, border, cfg)
     return {"ok": True, "size": [int(small.shape[1]), int(small.shape[0])], "maps": out,
             "edges_time_s": round(t_edges, 3), "learned": learned}
 

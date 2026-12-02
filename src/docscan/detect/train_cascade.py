@@ -35,7 +35,7 @@ from .heuristics import heuristic_stage
 
 log = logging.getLogger("docscan.detect.train_cascade")
 
-_SOURCES = ("contour", "hough", "overlap_resolved")
+_SOURCES = ("contour", "hough", "overlap_resolved", "map")  # append only: cached rows store the index
 
 
 # ----------------------------------------------------------------------------
@@ -349,6 +349,63 @@ def train(train_root, val_root, out, cfg, workers: int = 1, cache_dir=None, n_tr
 
 
 # ----------------------------------------------------------------------------
+# fit quality: predicted IoU of a quad with its document (cascade.quality)
+# ----------------------------------------------------------------------------
+def _fit_targets(rows: List[dict], cfg):
+    """(X, y_iou, groups) over the candidates that pass the heuristics: y = best IoU with any GT
+    document of the scene (0 for quads on distractors / background)."""
+    from ..data.annotations import load_annotation
+    X, y, g = [], [], []
+    for ri, r in enumerate(rows):
+        ann = load_annotation(Path(r["root"]) / "annotations" / f"{r['scene_id']}.json")
+        docs = [o.quad for o in ann.objects if o.kind == "document"]
+        for f, c in zip(r["feats"], _cands(r)):
+            if heuristic_stage(f, c, cfg) is not None:
+                continue
+            X.append(f)
+            y.append(max((quad_iou(c.quad, q) for q in docs), default=0.0))
+            g.append(ri)
+    return np.asarray(X, np.float32), np.asarray(y, np.float32), np.asarray(g)
+
+
+def train_quality(train_root, val_roots, cfg, workers: int = 1, cache_dir=None, out=None) -> dict:
+    """Gradient-boosting regressor of each quad's IoU with its document, on the same features as
+    the classifier. Report: MAE, and on val how often the best-predicted quad among the ones that
+    overlap a document (IoU >= 0.3) is a correct one (IoU >= 0.5), vs picking the highest quad_fit."""
+    from sklearn.ensemble import HistGradientBoostingRegressor
+    import joblib
+    import sklearn
+    X, y, _ = _fit_targets(build_dataset(train_root, cfg, workers, cache_dir), cfg)
+    log.info("quality: %d training quads (%.1f%% with IoU >= 0.5)", len(y), 100 * float((y >= 0.5).mean()))
+    est = HistGradientBoostingRegressor(learning_rate=0.05, max_iter=600, max_leaf_nodes=31,
+                                        random_state=int(cfg.seed)).fit(X, y)
+    report = {"n_train": int(len(y)), "val": {}}
+    fi = feature_names(cfg).index("quad_fit")
+    for vr in (val_roots if isinstance(val_roots, (list, tuple)) else [val_roots]):
+        Xv, yv, gv = _fit_targets(build_dataset(vr, cfg, workers, cache_dir), cfg)
+        pv = est.predict(Xv)
+        right_pred = right_fit = n = 0
+        for grp in np.unique(gv):
+            m = (gv == grp) & (yv >= 0.3)   # quads on some document of this scene
+            if m.sum() < 2:
+                continue
+            idx = np.where(m)[0]
+            n += 1
+            right_pred += yv[idx[np.argmax(pv[idx])]] >= 0.5
+            right_fit += yv[idx[np.argmax(Xv[idx, fi])]] >= 0.5
+        rep = {"mae": float(np.abs(pv - yv).mean()), "corr": float(np.corrcoef(pv, yv)[0, 1]),
+               "pick_correct_predicted": right_pred / max(n, 1), "pick_correct_quad_fit": right_fit / max(n, 1)}
+        report["val"][Path(vr).name] = rep
+        print(f"  {Path(vr).name:12s} MAE {rep['mae']:.3f}  corr {rep['corr']:.3f}  best-quad pick correct: "
+              f"predicted fit {rep['pick_correct_predicted']:.3f} vs quad_fit {rep['pick_correct_quad_fit']:.3f}")
+    out = resolve_path(out or cfg.cascade.quality.model_path)
+    joblib.dump({"model": est, "feature_names": feature_names(cfg), "sklearn_version": sklearn.__version__,
+                 "kind": "quality_iou_regressor"}, out, compress=3)
+    print(f"saved quality model -> {out} ({out.stat().st_size / 1e6:.1f} MB)")
+    return report
+
+
+# ----------------------------------------------------------------------------
 # stage 3: DL tie-breaker head (A6.1)
 # ----------------------------------------------------------------------------
 def _embed_pairs(rows: List[dict], split_root: Path, pairs: np.ndarray, cfg) -> np.ndarray:
@@ -460,11 +517,17 @@ if __name__ == "__main__":
     ap.add_argument("--config", default=None)
     ap.add_argument("--dl-head", action="store_true", help="train the stage-3 DL head (needs the stage-2 model)")
     ap.add_argument("--ignore-subtypes", default="", help="comma list: candidates on these distractor subtypes are not negatives")
+    ap.add_argument("--quality", action="store_true", help="train the fit-quality regressor (cascade.quality)")
+    ap.add_argument("--quality-val", nargs="*", default=None, help="extra val splits for the quality report")
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     c = load_config(a.config)
     cache = resolve_path(a.cache_dir) if a.cache_dir else None
-    if a.dl_head:
+    if a.quality:
+        trains = [resolve_path(t) for t in (a.train or ["data/synth/train"])]
+        vals = [resolve_path(v) for v in ([a.val] + (a.quality_val or []))]
+        rep = train_quality(trains if len(trains) > 1 else trains[0], vals, c, a.workers, cache)
+    elif a.dl_head:
         trains = [resolve_path(t) for t in (a.train or ["data/synth/train"])]
         rep = train_dl_head(trains if len(trains) > 1 else trains[0], resolve_path(a.val), c, a.workers, cache,
                             ignore=[t for t in a.ignore_subtypes.split(",") if t])

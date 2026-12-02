@@ -75,7 +75,7 @@ def _scale_detection(d: Detection, sx: float, sy: float) -> Detection:
 
 def process_scene(scene_path, cfg, out_dir, detections_override=None, *,
                   save_images: bool = True, on_doc: Optional[DocCallback] = None,
-                  enhance: bool = True) -> PipelineResult:
+                  enhance: bool = True, save_features: bool = False) -> PipelineResult:
     """Run the whole pipeline on one scene image and write its outputs.
 
     detections_override: optional List[Detection] in ORIGINAL scene coordinates that replaces
@@ -85,6 +85,8 @@ def process_scene(scene_path, cfg, out_dir, detections_override=None, *,
     on_doc: optional DocCallback; its run time is reported as timings_s["on_doc"] and is
         NOT included in timings_s["total"].
     enhance: False stops after the detections are written (detection-only benchmark runs).
+    save_features: True also writes each detection's cascade feature vector into detections.json
+        (the web app explains its decisions with them; off by default to keep the files small).
     """
     t0 = time.perf_counter()
     scene_path = Path(scene_path)
@@ -116,7 +118,7 @@ def process_scene(scene_path, cfg, out_dir, detections_override=None, *,
     if cfg.debug_validate:
         validate_detections(dets, scene.shape[:2])
 
-    write_json(out / "detections.json", [detection_to_dict(d) for d in dets])
+    write_json(out / "detections.json", [detection_to_dict(d, include_features=save_features) for d in dets])
     if save_images:
         write_image(out / "overlay.jpg", draw_detections(scene, dets))
     accepted = [d for d in dets if d.accepted]

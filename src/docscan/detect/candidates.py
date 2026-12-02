@@ -8,6 +8,9 @@ docscan.detect.candidates -- Member A. Candidate quadrilaterals (PLAN A2).
     nms_candidates(cands, iou_thresh)   -> [Candidate]
     find_candidates(scene, cfg)         -> [Candidate]             PUBLIC, full-res, ordered, ids 0..n-1
 
+The learned map is also read as page regions, one quad per page (source "map", map_quads.py, P8);
+classical outlines that contradict a page the map is sure of are dropped there.
+
 Recall matters more than precision here: the rejection cascade (A4) removes distractors and
 duplicates, but a document missed at this stage is lost for good.
 """
@@ -131,17 +134,26 @@ def paper_faces(paper: np.ndarray, borders: np.ndarray, cfg) -> np.ndarray:
     return ((lab > 0) & ~edge).astype(np.uint8) * 255
 
 
-def learned_maps(small_bgr: np.ndarray, cfg) -> Optional[Tuple[np.ndarray, np.ndarray]]:
-    """(border edge map, page faces) from the learned document maps (detect/docseg.py), as uint8
-    0/255 maps at the size of `small_bgr`; None when disabled or no model is available.
-    Faces = interior minus border: pages lying on each other come apart along the predicted border."""
+def learned_probs(small_bgr: np.ndarray, cfg) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """(interior, border) probabilities of the learned document map at the size of `small_bgr`;
+    None when disabled or no model is available."""
     lc = getattr(cfg.detect, "learned", None)
     if lc is None or not bool(lc.enabled):
         return None
     from .docseg import predict_maps
-    pm = predict_maps(small_bgr, cfg)
+    return predict_maps(small_bgr, cfg)
+
+
+def learned_maps(small_bgr: np.ndarray, cfg, probs: Optional[Tuple[np.ndarray, np.ndarray]] = None
+                 ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """(border edge map, page faces) from the learned document maps (detect/docseg.py), as uint8
+    0/255 maps at the size of `small_bgr`; None when disabled or no model is available.
+    Faces = interior minus border: pages lying on each other come apart along the predicted border.
+    `probs`: learned_probs already computed for this image."""
+    pm = probs if probs is not None else learned_probs(small_bgr, cfg)
     if pm is None:
         return None
+    lc = cfg.detect.learned
     interior, border = pm
     b = (border >= float(lc.border_thresh)).astype(np.uint8) * 255
     faces = ((interior >= float(lc.interior_thresh)) & (b == 0)).astype(np.uint8) * 255
@@ -645,6 +657,24 @@ def nms_candidates(cands: Sequence[Candidate], iou_thresh: float) -> List[Candid
     return kept
 
 
+def _with_map_pages(cands: List[Candidate], small: np.ndarray, probs: Tuple[np.ndarray, np.ndarray],
+                    cfg) -> List[Candidate]:
+    """P8 (detect.learned.map_quads): one quad per page region of the learned map, in front of the
+    classical candidates; where the map is sure of a page, classical outlines that cut it into
+    pieces, merge it with a neighbour or spill onto the desk are dropped, and so are repeats of a
+    map quad (IoU above dup_iou)."""
+    mq = getattr(cfg.detect.learned, "map_quads", None)
+    if mq is None or not bool(mq.enabled):
+        return cands
+    from .map_quads import map_candidates, suppress_conflicts
+    interior, border = probs
+    pages_c, pages, labels = map_candidates(interior, border, cfg)
+    if bool(mq.suppress):
+        lab = cv2.cvtColor(small, cv2.COLOR_BGR2LAB).astype(np.float32)
+        cands, _ = suppress_conflicts(cands, pages, labels, interior, cfg, lab)
+    return pages_c + [c for c in cands if all(quad_iou(c.quad, m.quad) <= float(mq.dup_iou) for m in pages_c)]
+
+
 def find_candidates(scene: np.ndarray, cfg) -> List[Candidate]:
     """All candidate document quads of a FULL-RES scene: ordered float32 quads and int32
     contours in full-res coordinates, cand_id 0..n-1. Never raises on odd input ([] instead)."""
@@ -680,7 +710,8 @@ def find_candidates(scene: np.ndarray, cfg) -> List[Candidate]:
             on_tf = bool(getattr(d.hough, "on_text_free", False)) and d.text_free.enabled and i == 3
             if d.use_hough_fallback and (i < 2 or on_tf) and len(cs) < int(d.hough.run_if_fewer_than):
                 cands += hough_candidates(m, cfg)
-        learned = learned_maps(small, cfg)
+        probs = learned_probs(small, cfg)
+        learned = learned_maps(small, cfg, probs)
         if learned is not None:
             border_map, faces = learned
             cands += contour_candidates(faces, cfg, cv2.RETR_EXTERNAL, framed)
@@ -703,6 +734,8 @@ def find_candidates(scene: np.ndarray, cfg) -> List[Candidate]:
         if framed:  # after the cap: extra proposals, never instead of a plain quad
             framed = nms_candidates(framed, float(d.nms_iou))[: int(d.frame_completion.max_extra)]
             cands += [f for f in framed if all(quad_iou(f.quad, c.quad) <= 0.9 for c in cands)]
+        if probs is not None:
+            cands = _with_map_pages(cands, small, probs, cfg)
         cands = sorted(cands, key=lambda c: -c.area)
         out: List[Candidate] = []
         H, W = scene.shape[:2]

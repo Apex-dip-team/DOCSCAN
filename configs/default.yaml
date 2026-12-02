@@ -71,9 +71,35 @@ detect:
     enabled: true             # missing model file or torch -> warns once, classical maps only
     model_path: models/docseg.pt
     input_side: 384           # network input long side (multiples of 32)
+    wide_short_side: 288      # a photo narrower than 4:3 (20:9 phone) is also seen at this short side ...
+    wide_max_side: 768        # ... (long side at most this); that map is used if it is sure of more pages and
+                              # keeps every page of the plain one (0 = off). 4:3 photos are seen as before.
     border_thresh: 0.5        # border probability -> binary edge map (contours + Hough)
     interior_thresh: 0.5      # interior probability -> page regions
     hough: true               # also run the Hough quads on the learned border map
+    map_quads:                # P8 (detect/map_quads.py): the map read as page regions, one quad per page
+      enabled: true           # F1 synth val .944 -> .960, DocCorner test .796 -> .804 (CI +.003..+.013)
+      seed_border_thresh: 0.5 # page seeds: interior >= interior_thresh and border below this ...
+      seed_erode_frac: 0.008  # ... eroded by this x long side (pages touching at a corner get one seed each)
+      min_seed_frac: 0.001    # smaller seeds (x image area) are noise
+      corner_skip: 0.08       # side fit ignores this share of each side at both ends (the map rounds corners)
+      min_fit: 0.7            # a region whose quad matches it worse (IoU) gives no candidate (none below 0.7
+                              # matched a document on the tuning sets)
+      extend_margin: 0.03     # a quad reaching out of the photo must match the region this much better
+      confident_fit: 0.95     # "confident" page: quad matches its region this well (synth val: 309 of 328
+      confident_interior: 0.7 # such pages hit a document at IoU >= 0.9) and mean interior >= this
+      suppress: true          # drop classical outlines that contradict a confident page:
+      piece_inside: 0.9       #   piece:  this share of it lies on the page,
+      piece_max_area: 0.6     #           and it is smaller than this x the page
+      hold_frac: 0.6          #   merges: holds this share of two or more confident pages
+      spill_band_frac: 0.05   #   spills: beyond a band of this x sqrt(page area) around the page,
+      spill_min_frac: 0.1     #           at least this x the page area,
+      spill_max_paper: 0.2    #           at most this share of it paper (map),
+      spill_veto_contrast: 0.1  #         unless every side has this colour contrast (an ID card whose portrait
+                              #           the map left out; tuning sets: keeps all 5 best outlines the rule
+                              #           dropped, still removes 88% of spills)
+      dup_iou: 0.95           # a classical outline this close to a map quad is a repeat; below it both stay
+                              # (an edge contour is often the more exact outline of the same page)
   use_hough_fallback: true
   hough:
     rho: 1
@@ -130,6 +156,15 @@ cascade:
   dedup_container_min_fit: 0.9      # ... if that outline fits a quad this well, and at least as well as
                                      # the piece (two touching pages merged into one outline fit worse)
   dedup_container_score_margin: 0.05 # ... and scores at least the piece's score minus this
+  quality:                    # fit-quality selection: the duplicate contest is won by the best predicted IoU
+    enabled: false            # OFF. The regressor picks the right quad among a page's quads far better than
+                              # quad_fit offline (val_clip 94.8% vs 83.6%), but end to end no variant was
+                              # significant (best: val +0.004, closeup -0.002, hard -0.005, clip +0.010), heavily
+                              # overlapping pages got worse, and on real photos it chose pieces (r01, r07).
+    model_path: models/cascade_quality.joblib   # trained by train_cascade --quality
+    min_score: 0.3            # a rejected quad may compete if the classifier gave it at least this ...
+    link_iou: 0.3             # ... and it overlaps an accepted quad at least this much
+    rank: fit                 # fit | fit_x_score (predicted IoU x P(document))
   combine:                    # experiment: network-aware classifier + a classical-feature partner
     enabled: false            # OFF. max: recovers 2 real docs (r24, r06) but brings back 3 false positives,
                               # synthetic F1 -0.013 / -0.027 / -0.002 / -0.020 (val / closeup / hard / clip).
@@ -164,6 +199,9 @@ cascade:
     weights_dir: data/cache/torch   # TORCH_HOME for the ImageNet weights (kept inside the project)
     batch_size: 64
     train: {cv_folds: 5, C: 1.0}    # out-of-fold p_ml picks the ambiguous TRAIN candidates; LR strength
+  map_trust:                  # P8: a confident map page (detect.learned.map_quads) in the ambiguous band is
+    enabled: true             # accepted without the DL tie-breaker, which leans towards rejecting documents;
+                              # P4 never merges two confident map pages
   final_accept_thresh: 0.75   # used when dl is disabled: ambiguous -> p_ml >= this. Chosen on val
                               # (hgb, T0: P 0.929 R 0.915 at 0.75; 0.5 gives P 0.878 R 0.930)
 
