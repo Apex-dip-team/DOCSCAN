@@ -142,3 +142,21 @@ def test_real_frame_portrait_turns_with_targets():
     assert (page & inter).sum() / (page | inter).sum() > 0.9
     neg = _real_frame(buf.tobytes(), np.full((4, 2), np.nan, np.float32))[1]
     assert neg.sum() == 0
+
+
+def test_docseg_real_training_leaves_out_every_always_excluded_source(tmp_path, monkeypatch):
+    """The learned map trains on the raw DocCorner parts, not on the exports: it must drop the same
+    sources the exports drop, or a leaky source left out of the exports still reaches training."""
+    import docscan.data.doccorner as dc
+    import docscan.detect.train_docseg as td
+    monkeypatch.setattr(dc, "ALWAYS_EXCLUDED", ("midv", "leaky_a"))   # what a future exclusion looks like
+    parts = tmp_path / "train_parts"
+    parts.mkdir()
+    src = np.array(["midv/1", "leaky_a/2", "receipts/3", "negative_coco/4"], dtype=object)
+    np.savez(parts / "data-00000.npz", jpg=np.array([b"a", b"b", b"c", b"d"], dtype=object),
+             corners=np.zeros((4, 4, 2), np.float32), source=src)
+    import inspect
+    default = inspect.signature(td._load_real).parameters["exclude"].default
+    assert default is td.ALWAYS_EXCLUDED and set(default) >= {"midv"}
+    jpg, _ = td._load_real(tmp_path, "train", exclude=dc.ALWAYS_EXCLUDED)
+    assert jpg == [b"c", b"d"]

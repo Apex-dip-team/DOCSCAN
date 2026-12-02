@@ -30,7 +30,7 @@ import cv2
 import numpy as np
 
 from ..config import load_config, resolve_path
-from ..data.doccorner import load_split, render_targets_quad
+from ..data.doccorner import ALWAYS_EXCLUDED, load_split, render_targets_quad
 from ..data.annotations import list_annotations, load_annotation
 from ..io_utils import read_image
 from .docseg import MODEL_VERSION, _build_net, input_size, render_targets, to_tensor
@@ -84,8 +84,10 @@ def _real_frame(jpg: bytes, corners: np.ndarray) -> Tuple[np.ndarray, np.ndarray
     return img, tgt
 
 
-def _load_real(root: Path, split: str, exclude=("midv",)):
-    """jpg bytes + corners of a converted DocCornerDataset split, without the excluded sources."""
+def _load_real(root: Path, split: str, exclude=ALWAYS_EXCLUDED):
+    """jpg bytes + corners of a converted DocCornerDataset split, without the excluded sources.
+    Same list as the exports (doccorner.ALWAYS_EXCLUDED): sources that can hold our MIDV test photos.
+    (Before 2026-12-02 this kept its own ("midv",) and so trained on id_detections / id_card_skew.)"""
     jpg, corners, source = load_split(root, split)
     keep = [i for i, s in enumerate(source) if not any(str(s).lower().startswith(e) for e in exclude)]
     return [jpg[i] for i in keep], corners[keep]
