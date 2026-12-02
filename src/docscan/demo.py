@@ -1,13 +1,16 @@
 """
 docscan.demo -- a small local web app for trying the pipeline on your own photos. Owner: B.
 
-    python -m docscan.demo [--port 8000] [--config path.yaml] [--no-browser]
+    python -m docscan.demo [--port 8000] [--config path.yaml] [--no-browser] [--samples DIR]
+                           [--host 0.0.0.0]   # also reachable from a phone on the same Wi-Fi
 
-Opens a page in the browser: drop a photo, see every outline the detector considered and, for
-each accepted document, the straightened page, the lighting-corrected page and the binarized
-page (all four methods). When the detector misses a page you can click its four corners
-yourself and run the rest of the pipeline on them. Uses only the standard library's HTTP server
-and listens on localhost only; photos are processed in a temporary folder and not kept.
+Opens a page in the browser: drop a photo (or take one with a phone), see every outline the
+detector considered and, for each accepted document, the straightened page, the lighting-corrected
+page and the black-and-white page (every binarization method). Outlines can be dragged, removed or
+drawn by hand and the back half of the pipeline re-run on them. Pages can be read with Tesseract
+(/api/ocr) and saved together as one PDF (built in the page). --samples DIR shows the photos in DIR
+as one-click examples. Uses only the standard library's HTTP server and listens on localhost
+unless --host says otherwise; photos are processed in a temporary folder and not kept.
 """
 from __future__ import annotations
 
@@ -16,12 +19,13 @@ import base64
 import json
 import logging
 import tempfile
+import time
 import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import cv2
 import numpy as np
@@ -30,6 +34,7 @@ from .config import load_config
 from .geometry import order_quad
 from .io_utils import read_image, read_json
 from .pipeline import process_scene
+from .quality import page_hints, page_quality, photo_hints
 from .types import Detection
 
 log = logging.getLogger("docscan.demo")
@@ -37,6 +42,9 @@ log = logging.getLogger("docscan.demo")
 PAGE = Path(__file__).with_name("demo_page.html")
 MAX_UPLOAD_MB = 40
 PREVIEW_SIDE = 1600          # the scene preview the page draws outlines on and takes clicks on
+SAMPLE_THUMB_SIDE = 480      # sample photos are listed as thumbnails this big
+SAMPLE_BANNER_SIDE = 1400    # ... and the featured one this big (?big=1)
+IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
 _lock = threading.Lock()     # one scan at a time: keeps memory at one photo's worth
 
 
@@ -65,6 +73,18 @@ def _manual_detections(quads: Sequence[Sequence[Sequence[float]]], w: int, h: in
     return dets
 
 
+def _decode(data: bytes) -> np.ndarray:
+    if not data:
+        raise ScanError("empty upload")
+    with tempfile.TemporaryDirectory(prefix="docscan_demo_") as tmp:
+        photo = Path(tmp) / "photo"
+        photo.write_bytes(data)
+        try:
+            return read_image(photo)
+        except FileNotFoundError:
+            raise ScanError("could not read that file as an image") from None
+
+
 def scan_bytes(data: bytes, cfg, quads: Optional[list] = None) -> Dict:
     """Run the pipeline on one encoded image. `quads` (corner lists in original photo pixels)
     replace the detector. Returns everything the page shows, images as data URLs."""
@@ -82,16 +102,20 @@ def scan_bytes(data: bytes, cfg, quads: Optional[list] = None) -> Dict:
         override = _manual_detections(quads, w, h) if quads is not None else None
 
         docs: List[Dict] = []
+        primary = str(cfg.binarize.primary)
 
         def keep(det, rect, enh, bins):
+            b = bins.get(primary) or next(iter(bins.values()))
             docs.append({"det_id": int(det.det_id),
                          "size": [int(rect.image.shape[1]), int(rect.image.shape[0])],
-                         "images": {"rectified": _data_url(rect.image), "gray": _data_url(enh.gray),
+                         "quality": page_quality(rect.image, enh.gray, b.binary),
+                         "images": {"rectified": _data_url(rect.image), "gray": _data_url(enh.gray, png=True),
                                     **{f"bin_{m}": _data_url(b.binary, png=True) for m, b in bins.items()}}})
 
         res = process_scene(photo, cfg, Path(tmp) / "out", detections_override=override,
                             save_images=False, on_doc=keep)
         meta = read_json(Path(res.out_dir) / "result.json")
+        doc_times = {r.det_id: r.timings_s for r in res.docs}
         sx, sy = meta["scene_scale"]
         dets = read_json(Path(res.out_dir) / "detections.json")
 
@@ -101,6 +125,15 @@ def scan_bytes(data: bytes, cfg, quads: Optional[list] = None) -> Dict:
     for doc in docs:
         doc.update({k: by_id[doc["det_id"]][k] for k in ("quad", "score", "decided_by", "source")})
     docs.sort(key=lambda doc: (doc["quad"][0][1], doc["quad"][0][0]))   # reading order, roughly
+    hints = photo_hints(w, h)
+    for i, doc in enumerate(docs):
+        hints += page_hints(doc["quality"], i + 1)
+    stages: Dict[str, float] = {"detect": res.timings_s.get("detect", 0.0)}
+    if "overlap" in res.timings_s:
+        stages["overlap"] = res.timings_s["overlap"]
+    for t in doc_times.values():
+        for k, v in t.items():
+            stages[k] = stages.get(k, 0.0) + v
 
     s = min(1.0, PREVIEW_SIDE / max(h, w))
     preview = cv2.resize(scene, (round(w * s), round(h * s)), interpolation=cv2.INTER_AREA) if s < 1 else scene
@@ -110,11 +143,136 @@ def scan_bytes(data: bytes, cfg, quads: Optional[list] = None) -> Dict:
             "detections": [{k: d[k] for k in ("det_id", "quad", "score", "accepted", "decided_by", "source")}
                            for d in dets],
             "docs": docs, "binarize_methods": list(cfg.binarize.methods),
-            "primary_method": str(cfg.binarize.primary),
+            "primary_method": primary, "hints": hints, "binarize_params": _binarize_params(cfg),
+            "timings": {k: round(v, 3) for k, v in stages.items()},
+            "thresholds": {"reject_lo": float(cfg.cascade.ml.reject_lo), "accept_hi": float(cfg.cascade.ml.accept_hi),
+                           "dl_accept": float(cfg.cascade.dl.accept_thresh)},
             "time_s": round(res.timings_s["total"], 2)}
 
 
-def make_server(host: str = "127.0.0.1", port: int = 8000, config: Optional[str] = None) -> ThreadingHTTPServer:
+def explain_bytes(data: bytes, cfg) -> Dict:
+    """What the candidate search sees (detect/candidates.py), for the page's under-the-hood view:
+    the edge maps on the downscaled photo and the learned document map, as images."""
+    from .detect.candidates import _downscale, edge_maps, preprocess
+    from .detect.docseg import predict_maps
+    scene = _decode(data)
+    d = cfg.detect
+    small, _ = _downscale(scene, int(d.max_side))
+    t = time.perf_counter()
+    gray, _ = preprocess(small, int(d.max_side), int(d.blur_ksize))
+    maps = edge_maps(gray, cfg, small_bgr=small)
+    t_edges = time.perf_counter() - t
+    names = ["canny", "canny_strong", "gradient"] + (["text_free"] if d.text_free.enabled else []) + ["paper"]
+    out = [{"key": k, "image": _data_url(255 - m, png=True)} for k, m in zip(names, maps)]   # ink on paper
+    learned = None
+    if bool(getattr(d.learned, "enabled", False)):
+        t = time.perf_counter()
+        pm = predict_maps(small, cfg)
+        if pm is not None:
+            interior, border = pm
+            heat = cv2.applyColorMap((np.clip(interior, 0, 1) * 255).astype(np.uint8), cv2.COLORMAP_INFERNO)
+            over = cv2.addWeighted(small, 0.35, heat, 0.65, 0)
+            over[border >= float(d.learned.border_thresh)] = (255, 255, 255)
+            learned = {"image": _data_url(over), "time_s": round(time.perf_counter() - t, 3)}
+    return {"ok": True, "size": [int(small.shape[1]), int(small.shape[0])], "maps": out,
+            "edges_time_s": round(t_edges, 3), "learned": learned}
+
+
+def _binarize_params(cfg) -> Dict:
+    """The settings the sliders start from (the configured ones)."""
+    b = cfg.binarize
+    out = {"otsu": {"offset": 0}, "tuned": {"k": float(b.tuned.k), "window_scale": 1.0,
+                                           "min_component_frac": float(b.tuned.min_component_frac)}}
+    for m in ("sauvola", "niblack", "wolf"):
+        sec = b.get(m)
+        if sec is not None:
+            out[m] = {"window": int(sec.window), "k": float(sec.k)}
+    return out
+
+
+BINARIZE_PARAMS = {   # what the page's sliders may change, with limits
+    "sauvola": {"window": (5, 301), "k": (0.0, 1.0)},
+    "niblack": {"window": (5, 2001), "k": (-1.0, 3.0)},
+    "wolf": {"window": (5, 301), "k": (0.0, 1.0)},
+    "tuned": {"k": (0.0, 1.0), "window_scale": (0.25, 4.0), "min_component_frac": (0.0, 0.2)},
+    "otsu": {"offset": (-80, 80)},
+}
+
+
+def binarize_bytes(data: bytes, method: str, params: Dict, config: Optional[str] = None) -> Dict:
+    """Re-run one binarization method on a page's lighting-corrected grey image with new settings."""
+    from .enhance.binarize import binarize_gray
+    if method not in BINARIZE_PARAMS:
+        raise ScanError(f"unknown method {method!r}")
+    gray = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_GRAYSCALE) if data else None
+    if gray is None:
+        raise ScanError("could not read that page image")
+    lim = BINARIZE_PARAMS[method]
+    vals = {}
+    for k, v in params.items():
+        if k not in lim:
+            raise ScanError(f"{method} has no setting {k!r}")
+        lo, hi = lim[k]
+        if not isinstance(v, (int, float)) or not lo <= v <= hi:
+            raise ScanError(f"{k} must be between {lo} and {hi}")
+        vals[k] = float(v)
+    t = time.perf_counter()
+    if method == "otsu":
+        thr, _ = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        thr = float(np.clip(thr + vals.get("offset", 0.0), 0, 255))
+        binary = np.where(gray > thr, 255, 0).astype(np.uint8)
+    else:
+        ov: Dict = {}
+        if method == "tuned":
+            base = load_config(config).binarize.tuned
+            if "k" in vals:
+                ov["binarize.tuned.k"] = vals["k"]
+            if "window_scale" in vals:
+                ov["binarize.tuned.window_mults"] = [float(m) * vals["window_scale"] for m in base.window_mults]
+            if "min_component_frac" in vals:
+                ov["binarize.tuned.min_component_frac"] = vals["min_component_frac"]
+        else:
+            if "window" in vals:
+                ov[f"binarize.{method}.window"] = int(vals["window"]) | 1
+            if "k" in vals:
+                ov[f"binarize.{method}.k"] = vals["k"]
+        cfg = load_config(config, overrides=ov)
+        binary = binarize_gray(gray, method, cfg)
+    return {"ok": True, "image": _data_url(binary, png=True), "ink": round(float((binary == 0).mean()), 4),
+            "time_s": round(time.perf_counter() - t, 3)}
+
+
+def ocr_bytes(data: bytes, cfg, words: bool = False) -> Dict:
+    """Read the text of one page image (the page sends its black-and-white page, already upright).
+    words=True also returns every word's box in image pixels (the searchable PDF's text layer)."""
+    from .eval.ocr_eval import run_ocr, tesseract_available
+    if not tesseract_available():
+        raise ScanError("text reading needs the Tesseract program (Ubuntu: sudo apt install tesseract-ocr)")
+    img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_GRAYSCALE) if data else None
+    if img is None:
+        raise ScanError("could not read that page image")
+    text, conf = run_ocr(img, cfg, k=0)
+    out = {"ok": True, "text": text, "confidence": round(conf, 1), "size": [int(img.shape[1]), int(img.shape[0])]}
+    if words:
+        import pytesseract
+        d = pytesseract.image_to_data(img, lang=str(cfg.eval.ocr.lang), config=f"--psm {int(cfg.eval.ocr.psm)}",
+                                      output_type=pytesseract.Output.DICT)
+        out["words"] = [{"t": t.strip(), "x": d["left"][i], "y": d["top"][i], "w": d["width"][i], "h": d["height"][i]}
+                        for i, t in enumerate(d["text"]) if (t or "").strip() and float(d["conf"][i]) >= 0]
+    return out
+
+
+def list_samples(folder: Optional[Path]) -> List[Path]:
+    if folder is None or not Path(folder).is_dir():
+        return []
+    return sorted(p for p in Path(folder).iterdir() if p.suffix.lower() in IMAGE_SUFFIXES and p.is_file())
+
+
+def make_server(host: str = "127.0.0.1", port: int = 8000, config: Optional[str] = None,
+                samples: Optional[Path] = None) -> ThreadingHTTPServer:
+    sample_files = {p.name: p for p in list_samples(samples)}
+    thumbs: Dict[tuple, bytes] = {}
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):   # keep the terminal quiet; errors are logged below
             pass
@@ -131,14 +289,27 @@ def make_server(host: str = "127.0.0.1", port: int = 8000, config: Optional[str]
             self._send(code, json.dumps(obj).encode(), "application/json")
 
         def do_GET(self):
-            if urlparse(self.path).path in ("/", "/index.html"):
-                self._send(200, PAGE.read_bytes(), "text/html; charset=utf-8")
-            else:
-                self._send(404, b"not found", "text/plain")
+            path = unquote(urlparse(self.path).path)
+            if path in ("/", "/index.html"):
+                return self._send(200, PAGE.read_bytes(), "text/html; charset=utf-8")
+            if path == "/api/samples":
+                return self._json(200, {"samples": list(sample_files)})
+            kind, _, name = path.lstrip("/").partition("/")
+            if kind in ("sample", "sample-thumb") and name in sample_files:   # only listed files
+                if kind == "sample":
+                    return self._send(200, sample_files[name].read_bytes(), "application/octet-stream")
+                side = SAMPLE_BANNER_SIDE if parse_qs(urlparse(self.path).query).get("big") else SAMPLE_THUMB_SIDE
+                if (name, side) not in thumbs:
+                    img = read_image(sample_files[name])
+                    s = min(1.0, side / max(img.shape[:2]))
+                    img = cv2.resize(img, None, fx=s, fy=s, interpolation=cv2.INTER_AREA) if s < 1 else img
+                    thumbs[(name, side)] = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 84])[1].tobytes()
+                return self._send(200, thumbs[(name, side)], "image/jpeg")
+            self._send(404, b"not found", "text/plain")
 
         def do_POST(self):
             url = urlparse(self.path)
-            if url.path != "/api/scan":
+            if url.path not in ("/api/scan", "/api/ocr", "/api/explain", "/api/binarize"):
                 return self._send(404, b"not found", "text/plain")
             n = int(self.headers.get("Content-Length") or 0)
             if n > MAX_UPLOAD_MB * 2 ** 20:
@@ -146,6 +317,17 @@ def make_server(host: str = "127.0.0.1", port: int = 8000, config: Optional[str]
             data = self.rfile.read(n)
             q = parse_qs(url.query)
             try:
+                if url.path != "/api/scan":
+                    cfg = load_config(config)
+                    with _lock:
+                        if url.path == "/api/ocr":
+                            return self._json(200, ocr_bytes(data, cfg, words=q.get("words", ["0"])[0] == "1"))
+                        if url.path == "/api/explain":
+                            return self._json(200, explain_bytes(data, cfg))
+                        params = json.loads(q.get("params", ["{}"])[0])
+                        if not isinstance(params, dict):
+                            raise ScanError("params must be a JSON object")
+                        return self._json(200, binarize_bytes(data, q.get("method", [""])[0], params, config))
                 quads = json.loads(q["quads"][0]) if "quads" in q else None
                 if quads is not None and (not isinstance(quads, list) or not quads):
                     raise ScanError("mark at least one page")
@@ -157,8 +339,8 @@ def make_server(host: str = "127.0.0.1", port: int = 8000, config: Optional[str]
             except (ScanError, json.JSONDecodeError) as e:
                 self._json(400, {"ok": False, "error": str(e)})
             except Exception as e:   # show it on the page instead of a dead request
-                log.exception("scan failed")
-                self._json(500, {"ok": False, "error": f"scan failed: {type(e).__name__}: {e}"})
+                log.exception("%s failed", url.path)
+                self._json(500, {"ok": False, "error": f"failed: {type(e).__name__}: {e}"})
 
     return ThreadingHTTPServer((host, port), Handler)
 
@@ -169,11 +351,23 @@ def main(argv=None) -> None:
     ap.add_argument("--host", default="127.0.0.1", help="127.0.0.1 = this computer only")
     ap.add_argument("--config", default=None)
     ap.add_argument("--no-browser", action="store_true")
+    ap.add_argument("--samples", type=Path, default=None,
+                    help="folder of photos shown as one-click examples (e.g. data/fixtures/scenes)")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
-    srv = make_server(a.host, a.port, a.config)
+    if a.samples is not None and not list_samples(a.samples):
+        print(f"note: no photos found in {a.samples}; the page will show no examples")
+    srv = make_server(a.host, a.port, a.config, a.samples)
     url = f"http://{'localhost' if a.host in ('127.0.0.1', '0.0.0.0') else a.host}:{srv.server_port}/"
     print(f"docscan demo running at {url}  (Ctrl+C to stop)")
+    if a.host == "0.0.0.0":
+        import socket
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sk:
+                sk.connect(("10.255.255.255", 1))     # no packet is sent; picks the LAN interface
+                print(f"on a phone on the same Wi-Fi: http://{sk.getsockname()[0]}:{srv.server_port}/")
+        except OSError:
+            pass
     if not a.no_browser:
         webbrowser.open(url)
     try:

@@ -33,8 +33,13 @@ python -m docscan.cli run --input data/fixtures/scenes --out results/demo
 ## Using it
 
 ```bash
-# try it in the browser: drop a photo, see each step, mark corners by hand if needed
+# the web app: one or many photos (or the webcam) -> every page found, flattened and cleaned.
+# Before/after slider, all binarization methods side by side, live sliders for their settings,
+# drag the outlines to fix them, photo-quality tips, copy the text, one (searchable) PDF of all pages,
+# and "Under the hood": the edge maps, the neural map, every candidate and why it was kept or rejected.
 python -m docscan.demo
+python -m docscan.demo --samples data/real/wikimedia24/scenes   # adds a row of one-click example photos
+python -m docscan.demo --host 0.0.0.0   # also open it on a phone on the same Wi-Fi (prints the address)
 
 # scan your own photo (or a whole folder of them)
 python -m docscan.cli run --input my_photo.jpg --out results/mine
