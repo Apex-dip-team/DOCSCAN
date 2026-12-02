@@ -25,6 +25,9 @@ DIM_BELOW = 110.0
 GLARE_MIN_BLOB = 0.02
 SMALL_PAGE_PX = 500
 SMALL_PHOTO_PX = 1000
+WHITE_BACKGROUND_FRAC = 0.5   # share of the photo that looks like paper (bright, colourless). Not a warning on
+                              # its own: Wikimedia photos with pages found reach 0.99 (white cards on white).
+                              # Shown only when NO page was found; the 3 handheld webcam photos: 0.59-0.64
 
 
 def sharpness(gray: np.ndarray) -> float:
@@ -71,3 +74,18 @@ def photo_hints(w: int, h: int) -> List[Dict]:
         return [{"level": "info", "page": None, "title": "Low-resolution photo",
                  "tip": f"{w} x {h} px. A phone photo at full size (3000+ px) keeps small text readable."}]
     return []
+
+
+def white_background_hint(scene_bgr, cfg) -> List[Dict]:
+    """For a photo in which no page was found: is the background itself paper-white? Then the page's
+    edges have nothing to stand out against (white page on a white wall or ceiling)."""
+    from .detect.candidates import _downscale, edge_maps, preprocess
+    small, _ = _downscale(scene_bgr, int(cfg.detect.max_side))
+    gray, _ = preprocess(small, int(cfg.detect.max_side), int(cfg.detect.blur_ksize))
+    frac = float((edge_maps(gray, cfg, small_bgr=small)[-1] > 0).mean())
+    if frac < WHITE_BACKGROUND_FRAC:
+        return []
+    return [{"level": "warn", "page": None, "title": "Page and background are both white",
+             "tip": f"About {round(100 * frac)}% of the photo is as bright and colourless as paper, so the page's "
+                    "edges hardly show. Hold it in front of something darker (a door, a shirt, the floor) or put it "
+                    "on a table, or mark its corners with \"Fix outlines\"."}]

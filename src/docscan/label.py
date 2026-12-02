@@ -197,6 +197,53 @@ def _thumb(path: Path) -> bytes:
     return cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 80])[1].tobytes()
 
 
+def _photo(out: Path, sid: str) -> Path:
+    p = out / "scenes" / f"{sid}.jpg"
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", sid) or not p.exists():
+        raise LabelError(f"unknown photo {sid!r}")
+    return p
+
+
+def route(method: str, path: str, body: bytes, out_root):
+    """One request of the labelling page -> (status, body bytes, content type). `path` is relative to
+    where the page is served ("" or "index.html" = the page), so the demo app can mount it under a
+    prefix (/label/<split>/) and the page's relative URLs keep working."""
+    out = Path(out_root)
+    path = path.strip("/")
+    js = lambda code, obj: (code, json.dumps(obj).encode(), "application/json")
+    if method == "GET":
+        try:
+            if path in ("", "index.html"):
+                return 200, PAGE.read_bytes(), "text/html; charset=utf-8"
+            if path == "api/photos":
+                return js(200, {"photos": list_photos(out), "out": str(out)})
+            kind, _, sid = path.partition("/")
+            if kind == "img":
+                return 200, _photo(out, sid).read_bytes(), "image/jpeg"
+            if kind == "thumb":
+                return 200, _thumb(_photo(out, sid)), "image/jpeg"
+            if kind == "labels":
+                _photo(out, sid)
+                return js(200, {"labels": load_labels(out, sid)})
+            return 404, b"not found", "text/plain"
+        except LabelError as e:
+            return js(404, {"ok": False, "error": str(e)})
+    kind, _, sid = path.partition("/")
+    if method != "POST" or kind != "labels":
+        return 404, b"not found", "text/plain"
+    try:
+        req = json.loads(body or b"{}")
+        pages = req.get("pages") or []
+        if not isinstance(pages, list):
+            raise LabelError("pages must be a list")
+        return js(200, {"ok": True, "saved": save_labels(out, sid, pages, empty=bool(req.get("empty")))})
+    except (LabelError, json.JSONDecodeError, AttributeError) as e:
+        return js(400, {"ok": False, "error": str(e)})
+    except Exception as e:
+        log.exception("save failed")
+        return js(500, {"ok": False, "error": f"save failed: {type(e).__name__}: {e}"})
+
+
 def make_server(host: str, port: int, out_root) -> ThreadingHTTPServer:
     out = Path(out_root)
 
@@ -204,59 +251,20 @@ def make_server(host: str, port: int, out_root) -> ThreadingHTTPServer:
         def log_message(self, fmt, *args):   # keep the terminal quiet
             log.debug(fmt, *args)
 
-        def _send(self, code: int, body: bytes, ctype: str) -> None:
+        def _reply(self, method: str, body: bytes = b"") -> None:
+            code, data, ctype = route(method, unquote(urlparse(self.path).path), body, out)
             self.send_response(code)
             self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            self.wfile.write(body)
-
-        def _json(self, code: int, obj) -> None:
-            self._send(code, json.dumps(obj).encode(), "application/json")
-
-        def _photo(self, sid: str) -> Path:
-            p = out / "scenes" / f"{sid}.jpg"
-            if not re.fullmatch(r"[A-Za-z0-9_-]+", sid) or not p.exists():
-                raise LabelError(f"unknown photo {sid!r}")
-            return p
+            self.wfile.write(data)
 
         def do_GET(self):
-            path = unquote(urlparse(self.path).path)
-            try:
-                if path in ("/", "/index.html"):
-                    return self._send(200, PAGE.read_bytes(), "text/html; charset=utf-8")
-                if path == "/api/photos":
-                    return self._json(200, {"photos": list_photos(out), "out": str(out)})
-                kind, _, sid = path.strip("/").partition("/")
-                if kind == "img":
-                    return self._send(200, self._photo(sid).read_bytes(), "image/jpeg")
-                if kind == "thumb":
-                    return self._send(200, _thumb(self._photo(sid)), "image/jpeg")
-                if kind == "labels":
-                    self._photo(sid)
-                    return self._json(200, {"labels": load_labels(out, sid)})
-                self._send(404, b"not found", "text/plain")
-            except LabelError as e:
-                self._json(404, {"ok": False, "error": str(e)})
+            self._reply("GET")
 
         def do_POST(self):
-            path = unquote(urlparse(self.path).path)
-            kind, _, sid = path.strip("/").partition("/")
-            if kind != "labels":
-                return self._send(404, b"not found", "text/plain")
-            try:
-                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
-                pages = body.get("pages") or []
-                if not isinstance(pages, list):
-                    raise LabelError("pages must be a list")
-                saved = save_labels(out, sid, pages, empty=bool(body.get("empty")))
-                self._json(200, {"ok": True, "saved": saved})
-            except (LabelError, json.JSONDecodeError, AttributeError) as e:
-                self._json(400, {"ok": False, "error": str(e)})
-            except Exception as e:
-                log.exception("save failed")
-                self._json(500, {"ok": False, "error": f"save failed: {type(e).__name__}: {e}"})
+            self._reply("POST", self.rfile.read(int(self.headers.get("Content-Length") or 0)))
 
     return ThreadingHTTPServer((host, port), Handler)
 

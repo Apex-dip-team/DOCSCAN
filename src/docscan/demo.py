@@ -30,11 +30,12 @@ from urllib.parse import parse_qs, unquote, urlparse
 import cv2
 import numpy as np
 
-from .config import load_config
+from .config import load_config, resolve_path
 from .geometry import order_quad
 from .io_utils import read_image, read_json
 from .pipeline import process_scene
-from .quality import page_hints, page_quality, photo_hints
+from .quality import page_hints, page_quality, photo_hints, white_background_hint
+from . import collect, label
 from .types import Detection
 
 log = logging.getLogger("docscan.demo")
@@ -126,6 +127,8 @@ def scan_bytes(data: bytes, cfg, quads: Optional[list] = None) -> Dict:
         doc.update({k: by_id[doc["det_id"]][k] for k in ("quad", "score", "decided_by", "source")})
     docs.sort(key=lambda doc: (doc["quad"][0][1], doc["quad"][0][0]))   # reading order, roughly
     hints = photo_hints(w, h)
+    if not docs and quads is None:
+        hints += white_background_hint(scene, cfg)
     for i, doc in enumerate(docs):
         hints += page_hints(doc["quality"], i + 1)
     stages: Dict[str, float] = {"detect": res.timings_s.get("detect", 0.0)}
@@ -171,7 +174,8 @@ def explain_bytes(data: bytes, cfg) -> Dict:
         if pm is not None:
             interior, border = pm
             heat = cv2.applyColorMap((np.clip(interior, 0, 1) * 255).astype(np.uint8), cv2.COLORMAP_INFERNO)
-            over = cv2.addWeighted(small, 0.35, heat, 0.65, 0)
+            a = (0.75 * np.clip(interior, 0, 1))[..., None]            # photo untouched where no page is seen
+            over = (small * (1 - a) + heat * a).astype(np.uint8)
             over[border >= float(d.learned.border_thresh)] = (255, 255, 255)
             learned = {"image": _data_url(over), "time_s": round(time.perf_counter() - t, 3)}
     return {"ok": True, "size": [int(small.shape[1]), int(small.shape[0])], "maps": out,
@@ -269,8 +273,9 @@ def list_samples(folder: Optional[Path]) -> List[Path]:
 
 
 def make_server(host: str = "127.0.0.1", port: int = 8000, config: Optional[str] = None,
-                samples: Optional[Path] = None) -> ThreadingHTTPServer:
+                samples: Optional[Path] = None, data_root: Optional[Path] = None) -> ThreadingHTTPServer:
     sample_files = {p.name: p for p in list_samples(samples)}
+    data_root = Path(data_root) if data_root is not None else resolve_path("data/real")
     thumbs: Dict[tuple, bytes] = {}
 
     class Handler(BaseHTTPRequestHandler):
@@ -288,10 +293,30 @@ def make_server(host: str = "127.0.0.1", port: int = 8000, config: Optional[str]
         def _json(self, code: int, obj: Dict) -> None:
             self._send(code, json.dumps(obj).encode(), "application/json")
 
+        def _label(self, method: str, path: str, body: bytes = b"") -> bool:
+            """/label/<split>/... -> the labelling page and its API for that split."""
+            parts = path.split("/", 3)          # "", "label", split, rest
+            if len(parts) < 3 or parts[1] != "label":
+                return False
+            if len(parts) == 3:                 # /label/test -> /label/test/ (relative URLs need the slash)
+                self.send_response(301); self.send_header("Location", path + "/"); self.end_headers()
+                return True
+            try:
+                folder = collect.split_dir(data_root, parts[2])
+            except collect.CollectError as e:
+                self._json(404, {"ok": False, "error": str(e)})
+                return True
+            self._send(*label.route(method, parts[3], body, folder))
+            return True
+
         def do_GET(self):
             path = unquote(urlparse(self.path).path)
             if path in ("/", "/index.html"):
                 return self._send(200, PAGE.read_bytes(), "text/html; charset=utf-8")
+            if path == "/api/data":
+                return self._json(200, {"ok": True, **collect.summary(data_root)})
+            if self._label("GET", path):
+                return
             if path == "/api/samples":
                 return self._json(200, {"samples": list(sample_files)})
             kind, _, name = path.lstrip("/").partition("/")
@@ -309,14 +334,24 @@ def make_server(host: str = "127.0.0.1", port: int = 8000, config: Optional[str]
 
         def do_POST(self):
             url = urlparse(self.path)
-            if url.path not in ("/api/scan", "/api/ocr", "/api/explain", "/api/binarize"):
-                return self._send(404, b"not found", "text/plain")
+            path = unquote(url.path)
             n = int(self.headers.get("Content-Length") or 0)
             if n > MAX_UPLOAD_MB * 2 ** 20:
                 return self._json(413, {"ok": False, "error": f"photo is larger than {MAX_UPLOAD_MB} MB"})
+            if path.startswith("/label/"):
+                return self._label("POST", path, self.rfile.read(n)) or self._send(404, b"not found", "text/plain")
+            if path not in ("/api/scan", "/api/ocr", "/api/explain", "/api/binarize", "/api/data/add", "/api/data/delete"):
+                return self._send(404, b"not found", "text/plain")
             data = self.rfile.read(n)
             q = parse_qs(url.query)
+            arg = lambda k: q.get(k, [""])[0]
             try:
+                if path == "/api/data/add":
+                    sid = collect.add_photo(data_root, arg("split"), arg("session"), data, arg("name"))
+                    return self._json(200, {"ok": True, "id": sid, **collect.summary(data_root)})
+                if path == "/api/data/delete":
+                    collect.delete_photo(data_root, arg("split"), arg("id"))
+                    return self._json(200, {"ok": True, **collect.summary(data_root)})
                 if url.path != "/api/scan":
                     cfg = load_config(config)
                     with _lock:
@@ -336,7 +371,7 @@ def make_server(host: str = "127.0.0.1", port: int = 8000, config: Optional[str]
                 with _lock:
                     out = scan_bytes(data, cfg, quads)
                 self._json(200, out)
-            except (ScanError, json.JSONDecodeError) as e:
+            except (ScanError, collect.CollectError, json.JSONDecodeError) as e:
                 self._json(400, {"ok": False, "error": str(e)})
             except Exception as e:   # show it on the page instead of a dead request
                 log.exception("%s failed", url.path)
@@ -351,13 +386,15 @@ def main(argv=None) -> None:
     ap.add_argument("--host", default="127.0.0.1", help="127.0.0.1 = this computer only")
     ap.add_argument("--config", default=None)
     ap.add_argument("--no-browser", action="store_true")
+    ap.add_argument("--data-root", type=Path, default=None,
+                    help="where the app's own training / test photos go (default data/real)")
     ap.add_argument("--samples", type=Path, default=None,
                     help="folder of photos shown as one-click examples (e.g. data/fixtures/scenes)")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
     if a.samples is not None and not list_samples(a.samples):
         print(f"note: no photos found in {a.samples}; the page will show no examples")
-    srv = make_server(a.host, a.port, a.config, a.samples)
+    srv = make_server(a.host, a.port, a.config, a.samples, a.data_root)
     url = f"http://{'localhost' if a.host in ('127.0.0.1', '0.0.0.0') else a.host}:{srv.server_port}/"
     print(f"docscan demo running at {url}  (Ctrl+C to stop)")
     if a.host == "0.0.0.0":

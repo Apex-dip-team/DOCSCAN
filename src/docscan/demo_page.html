@@ -337,6 +337,50 @@ select.sel { background: var(--deep); border: 1px solid var(--s4); border-radius
 .time span:last-child { text-align: right; color: var(--soft); font-variant-numeric: tabular-nums; }
 .hnav { display: flex; justify-content: space-between; gap: 10px; margin-top: 18px; }
 
+/* ---------- training data ---------- */
+.topnav { display: inline-flex; align-items: center; gap: 7px; border: 0; background: transparent; color: var(--soft); font-weight: 700;
+          font-size: 14px; cursor: pointer; padding: 8px 12px; border-radius: 999px; }
+.topnav:hover, .topnav.on { background: var(--s2); color: #fff; }
+.topnav svg { width: 17px; height: 17px; }
+.data { padding-top: 22px; padding-bottom: 50px; }
+.sets { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 20px; }
+.set { background: var(--s1); border-radius: 12px; padding: 18px; box-shadow: inset 0 0 0 1px rgba(255,255,255,.04); }
+.set h3 { margin: 0; font-size: 19px; display: flex; align-items: center; gap: 10px; }
+.set h3 .tag2 { font-size: 11px; letter-spacing: .12em; text-transform: uppercase; background: var(--s3); color: var(--soft); padding: 3px 8px; border-radius: 4px; }
+.set p { color: var(--muted); font-size: 13px; margin: 6px 0 14px; }
+.big2 { font-size: 34px; font-weight: 900; letter-spacing: -.03em; line-height: 1; }
+.big2 small { font-size: 15px; color: var(--muted); font-weight: 600; letter-spacing: 0; }
+.bar2 { height: 8px; border-radius: 4px; background: var(--s3); overflow: hidden; margin: 12px 0 8px; position: relative; }
+.bar2 i { position: absolute; left: 0; top: 0; bottom: 0; background: var(--s4); border-radius: 4px; }
+.bar2 b { position: absolute; left: 0; top: 0; bottom: 0; background: var(--red); border-radius: 4px; }
+.stats { display: flex; flex-wrap: wrap; gap: 6px 16px; color: var(--muted); font-size: 13px; margin-bottom: 14px; }
+.stats b { color: #fff; }
+.adder { margin-top: 18px; background: var(--s1); border-radius: 12px; padding: 18px; display: grid; gap: 14px; }
+.adder .rowf { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.adder input[type=text] { background: var(--deep); border: 1px solid var(--s4); border-radius: 6px; padding: 10px 12px; color: #fff; font-size: 14px; min-width: 260px; flex: 1; }
+.adder .note { color: var(--muted); font-size: 13px; }
+.adder .note.err { color: #ff8a8f; }
+.sess { margin-top: 22px; }
+.sess h4 { margin: 0 0 8px; font-size: 15px; display: flex; gap: 10px; align-items: baseline; }
+.sess h4 span { color: var(--muted); font-weight: 400; font-size: 13px; }
+.sessrow { background: var(--s1); border-radius: 10px; padding: 12px 14px; margin-top: 8px; }
+.sessrow .hd { display: flex; justify-content: space-between; gap: 10px; align-items: center; font-size: 14px; }
+.sessrow .hd span { color: var(--muted); font-size: 13px; }
+.thumbs { display: flex; gap: 6px; overflow-x: auto; margin-top: 10px; padding-bottom: 4px; scrollbar-width: thin; scrollbar-color: var(--s4) transparent; }
+.th2 { position: relative; flex: none; width: 92px; height: 70px; border-radius: 5px; overflow: hidden; background: var(--s2); }
+.th2 img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.th2 .ok { position: absolute; left: 4px; bottom: 4px; font-size: 10px; font-weight: 800; background: rgba(0,0,0,.75); padding: 1px 5px; border-radius: 3px; }
+.th2 .ok.y { background: var(--red); }
+.th2 button { position: absolute; top: 3px; right: 3px; width: 20px; height: 20px; border-radius: 50%; border: 0; background: rgba(0,0,0,.8);
+              color: #fff; font-size: 11px; cursor: pointer; opacity: 0; transition: opacity .15s; }
+.th2:hover button { opacity: 1; }
+.th2 button:hover { background: var(--red); }
+details.guide { margin-top: 18px; background: var(--s1); border-radius: 12px; padding: 14px 18px; }
+details.guide summary { cursor: pointer; font-weight: 800; font-size: 15px; }
+details.guide ul { margin: 10px 0 0; padding-left: 18px; color: var(--soft); font-size: 14px; line-height: 1.6; }
+details.guide b { color: #fff; }
+@media (max-width: 900px) { .sets { grid-template-columns: 1fr; } }
+
 /* ---------- overlays ---------- */
 .overlay { position: fixed; inset: 0; z-index: 50; background: rgba(5,5,5,.9); backdrop-filter: blur(8px); display: flex; flex-direction: column;
            animation: fadeIn .2s ease; }
@@ -428,6 +472,7 @@ footer { color: var(--dim); font-size: 12px; text-align: center; padding: 34px 1
     <button class="brand" id="brand" title="Home"><b>docscan</b></button>
     <div class="crumbs" id="crumbs"></div>
     <div class="grow"></div>
+    <button class="topnav" id="dataBtn" title="Collect and label your own photos, and train the model on them"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M4 7h3l2-3h6l2 3h3v12H4z"/><circle cx="12" cy="13" r="3.5"/></svg>Training data</button>
     <div class="lock"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg><span>Runs on this computer · photos are not kept</span></div>
   </div>
 </header>
@@ -619,6 +664,50 @@ footer { color: var(--dim); font-size: 12px; text-align: center; padding: 34px 1
   <div class="hnav"><button class="btn ghost" id="hPrev">← Previous step</button><button class="btn red" id="hNext">Next step →</button></div>
 </main>
 
+<!-- ================= TRAINING DATA ================= -->
+<main id="dataView" class="data wrap" hidden>
+  <div class="rhead">
+    <h1>Training <em>data</em></h1>
+    <div class="chips" id="dataChips"></div>
+  </div>
+  <p class="sub" style="max-width:820px;margin:10px 0 0;font-size:14px">Your own photos of pages held up, on walls, in rooms: the cases the public datasets miss.
+    The <b>test set</b> measures the model and is never trained on. The <b>training set</b> teaches it. Label every photo (4 corners per document)
+    before it counts.</p>
+  <div class="sets" id="sets"></div>
+
+  <div class="adder">
+    <div class="rowf"><b style="font-size:16px">Add photos to</b><div class="seg" id="splitSeg"><button data-s="test" class="on">Test set</button><button data-s="train">Training set</button></div></div>
+    <div class="rowf"><input type="text" id="sessName" list="sessList" placeholder="Session name, e.g. bedroom white wall" maxlength="40" spellcheck="false"><datalist id="sessList"></datalist></div>
+    <div class="note" id="sessNote">A session is one place and one set of documents. It stays in one set, so the test score stays honest.</div>
+    <div class="rowf">
+      <button class="btn white" id="dWebcam"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><rect x="3" y="6" width="13" height="12" rx="2"/><path d="M16 10l5-3v10l-5-3z"/></svg>Webcam</button>
+      <button class="btn white" id="dCamera" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>Take a photo</button>
+      <button class="btn" id="dFiles"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M12 16V4m0 0-5 5m5-5 5 5"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg>Choose photos</button>
+      <span class="sub" id="addStatus"></span>
+    </div>
+  </div>
+
+  <details class="guide" id="guide"><summary>What to photograph (open me first)</summary><ul>
+    <li><b>Vary everything, repeat little:</b> 20 papers × 5 places beats 5 papers × 20 angles. At most 3–5 shots of one paper in one spot.</li>
+    <li><b>Documents:</b> A4 printouts (front and blank back), notebook pages, receipts, a book, ID-sized cards, envelopes, coloured and glossy paper, handwritten, folded or curled.</li>
+    <li><b>Backgrounds:</b> lots of <b>white wall and ceiling</b> (the hard case), plus coloured or dark walls, curtains, a messy room, bed, floor, outdoors, a desk.</li>
+    <li><b>Holding:</b> one or two hands, fingers over a corner or an edge, page partly out of the photo, flat and bent, near and far.</li>
+    <li><b>Angle and light:</b> straight on, tilted 15–45°, from below, sideways or upside down; daylight, lamp, a window behind the page, shadows, glare.</li>
+    <li><b>Cameras:</b> laptop webcam and phone; some slightly blurry. <b>Several documents</b> in one photo now and then.</li>
+    <li><b>No document at all</b> in about 15% of photos (empty wall, just a hand, a screen, a poster): they teach what not to keep.</li>
+    <li><b>Test set first, about 60 photos</b>, from its own sessions (its own rooms and documents). Then the training set: 200+.</li>
+    <li><b>Labelling:</b> click all 4 corners of every document, also a corner under your thumb (where it would be). Mostly out of the photo: visibility "little".</li>
+  </ul></details>
+
+  <div id="sessLists"></div>
+
+  <div class="sets" style="grid-template-columns:1fr">
+    <div class="set"><h3>Train the model <span class="tag2">next step</span></h3>
+      <p id="trainNote">Training from this page comes next: it trains a trial model in the background, scores it on your test set, the Wikimedia photos and the synthetic sets,
+        and replaces the current model only when you choose so. Collect and label the test set first.</p></div>
+  </div>
+</main>
+
 <footer>docscan · digital image processing course project · photos go only to the docscan program running on this computer</footer>
 
 <!-- overlays -->
@@ -663,6 +752,8 @@ footer { color: var(--dim); font-size: 12px; text-align: center; padding: 34px 1
 
 <input id="file" type="file" accept="image/*" multiple hidden>
 <input id="camera" type="file" accept="image/*" capture="environment" hidden>
+<input id="dFile" type="file" accept="image/*" multiple hidden>
+<input id="dCam" type="file" accept="image/*" capture="environment" hidden>
 <div id="zoom"><img alt=""></div>
 <div id="dropOverlay"><div>Drop to scan<small>one or more photos</small></div></div>
 <div id="toast" role="status" aria-live="polite"></div>
@@ -755,15 +846,17 @@ function apply(st) {
   if (st.sid != null) { const i = scans.findIndex((s) => s.id === st.sid); if (i >= 0 && i !== cur) { cur = i; sel = 0; stopEditing(); } }
   if (st.v === "result" && !(S() && S().result)) st = S() && S().status !== "error" ? { v: "busy", sid: S().id } : { v: "home" };
   if (st.v === "hood" && !(S() && S().result)) st = { v: "home" };
-  for (const v of ["homeView", "busyView", "resultView", "hoodView"]) $(v).hidden = v !== st.v + "View";
+  for (const v of ["homeView", "busyView", "resultView", "hoodView", "dataView"]) $(v).hidden = v !== st.v + "View";
+  $("dataBtn").classList.toggle("on", st.v === "data");
   $("backBtn").hidden = st.v === "home";
   const name = S() ? esc(S().name) : "";
-  const crumbs = { home: "", busy: "Scanning", result: name, hood: name + " <i>/</i> Under the hood" };
+  const crumbs = { home: "", busy: "Scanning", result: name, hood: name + " <i>/</i> Under the hood", data: "Training data" };
   $("crumbs").innerHTML = crumbs[st.v] ? `<i>/</i><span>${crumbs[st.v]}</span>` : "";
   if (st.v === "home") renderHome();
   if (st.v === "busy") renderBusy();
   if (st.v === "result") renderResult();
   if (st.v === "hood") openHood();
+  if (st.v === "data") loadData();
   if (st.overlay) openOverlay(st.overlay);
   const key = `${st.v}:${st.sid}`;   // a new screen starts at the top; closing an overlay keeps the place
   if (key !== apply.last) window.scrollTo({ top: 0, behavior: "instant" });
@@ -1421,11 +1514,15 @@ function snap() {
 }
 function renderShots() {
   $("shots").innerHTML = ""; shots.forEach((f) => { const i = document.createElement("img"); i.src = URL.createObjectURL(f); $("shots").appendChild(i); });
-  $("camDone").disabled = !shots.length; $("camDone").textContent = shots.length ? `Scan ${plural(shots.length, "photo")}` : "Scan photos";
+  const verb = camTarget === "data" ? `Save to ${dsplit === "test" ? "test" : "training"} set` : "Scan";
+  $("camDone").disabled = !shots.length; $("camDone").textContent = shots.length ? `${verb}: ${plural(shots.length, "photo")}` : verb;
 }
 $("snap").onclick = snap;
 $("camSel").onchange = () => { stopWebcam(); openWebcam(); };
-$("camDone").onclick = () => { const f = shots; shots = []; stopWebcam(); history.back(); setTimeout(() => addFiles(f), 80); };
+$("camDone").onclick = () => {
+  const f = shots; shots = []; stopWebcam(); history.back();
+  setTimeout(() => (camTarget === "data" ? uploadData(f) : addFiles(f)), 80);
+};
 
 /* ---------------- overlays (each one is a history entry, so Back closes it) ---------------- */
 function openOverlayState(name) { go({ ...(history.state || { v: "home" }), overlay: name }); }
@@ -1509,7 +1606,7 @@ function drawHood(key) {
   const c = $("hoodCanvas"); if (!c) return;
   const s = S(), r = s.result, img = s.previewImg, x = c.getContext("2d"), k = r.preview_scale;
   c.width = img.width; c.height = img.height; x.drawImage(img, 0, 0);
-  x.fillStyle = "rgba(0,0,0,.45)"; x.fillRect(0, 0, c.width, c.height);
+  x.fillStyle = "rgba(0,0,0,.18)"; x.fillRect(0, 0, c.width, c.height);   // light: the photo must keep its real brightness
   const lw = Math.max(1.5, Math.max(c.width, c.height) / 600);
   const list = r.detections.map((d, i) => ({ d, i })).sort((a, b) => a.d.accepted - b.d.accepted);
   for (const { d, i } of list) {
@@ -1525,12 +1622,91 @@ $("hPrev").onclick = () => { if (hoodStep > 0) { hoodStep--; renderHood(); } };
 $("hNext").onclick = () => { if (hoodStep < HOOD_STEPS.length - 1) { hoodStep++; renderHood(); } else back(); };
 $("hoodBtn").onclick = () => { hoodStep = 0; go({ v: "hood", sid: S().id }); };
 
+/* ---------------- training data: collect + label ---------------- */
+let camTarget = "scan", dsplit = "test", dataState = null;
+const TARGET = { test: 60, train: 200 };
+async function loadData() {
+  try { dataState = await (await fetch("/api/data")).json(); } catch (e) { return toast("Could not read the photo sets: " + e.message, true); }
+  renderData();
+}
+function renderData() {
+  const d = dataState; if (!d) return;
+  const total = d.test.labelled + d.train.labelled;
+  $("dataChips").innerHTML = [`${d.test.photos + d.train.photos} photos`, `${total} labelled`, `${d.test.pages + d.train.pages} documents marked`]
+    .map((c) => `<span class="chip">${c}</span>`).join("");
+  $("sets").innerHTML = ["test", "train"].map((k) => {
+    const s = d[k], tgt = TARGET[k], n = Object.keys(s.sessions).length;
+    return `<div class="set"><h3>${k === "test" ? "Test set" : "Training set"} <span class="tag2">${k === "test" ? "never trained on" : "teaches the model"}</span></h3>
+      <p>${k === "test" ? "Scores the model honestly. Aim for about 60 photos from their own rooms and documents." : "Aim for 200 or more, as varied as you can."}</p>
+      <div class="big2">${s.labelled}<small> / ${tgt} labelled</small></div>
+      <div class="bar2"><i style="width:${Math.min(100, 100 * s.photos / tgt)}%"></i><b style="width:${Math.min(100, 100 * s.labelled / tgt)}%"></b></div>
+      <div class="stats"><span><b>${s.photos}</b> photos</span><span><b>${s.photos - s.labelled}</b> to label</span><span><b>${s.pages}</b> documents</span>
+        <span><b>${s.no_document}</b> without a document</span><span><b>${n}</b> ${n === 1 ? "session" : "sessions"}</span></div>
+      <div class="line"><a class="btn ${s.photos - s.labelled ? "red" : ""} sm" href="/label/${k}/" ${s.photos ? "" : 'style="pointer-events:none;opacity:.4"'}>Label ${k === "test" ? "test" : "training"} photos</a></div></div>`;
+  }).join("");
+  $("splitSeg").querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.dataset.s === dsplit));
+  $("sessList").innerHTML = Object.keys(d[dsplit].sessions).map((x) => `<option value="${esc(x)}">`).join("");
+  $("sessLists").innerHTML = ["test", "train"].map((k) => {
+    const ss = Object.entries(d[k].sessions); if (!ss.length) return "";
+    return `<div class="sess"><h4>${k === "test" ? "Test" : "Training"} sessions <span>${plural(ss.length, "session")}</span></h4>` + ss.map(([name, s]) =>
+      `<div class="sessrow"><div class="hd"><b>${esc(name)}</b><span>${s.labelled} / ${plural(s.photos, "photo")} labelled</span></div><div class="thumbs">` +
+      s.ids.map((id) => `<div class="th2"><img loading="lazy" alt="" src="/label/${k}/thumb/${id}"><span class="ok"></span><button data-del="${k}|${id}" title="Delete this photo" aria-label="Delete">✕</button></div>`).join("") +
+      `</div></div>`).join("") + `</div>`;
+  }).join("");
+  // labelled marks need the per-photo state: ask the labelling API of each split once
+  ["test", "train"].forEach(async (k) => {
+    if (!d[k].photos) return;
+    const rows = (await (await fetch(`/label/${k}/api/photos`)).json()).photos, done = new Map(rows.map((r) => [r.id, r]));
+    $("sessLists").querySelectorAll(`[data-del^="${k}|"]`).forEach((b) => {
+      const r = done.get(b.dataset.del.split("|")[1]), tag = b.parentElement.querySelector(".ok");
+      if (r && r.done) { tag.textContent = r.n_pages ? `${r.n_pages} doc` : "no doc"; tag.classList.add("y"); } else tag.textContent = "to label";
+    });
+  });
+  $("sessLists").querySelectorAll("[data-del]").forEach((b) => (b.onclick = async () => {
+    const [split, id] = b.dataset.del.split("|");
+    if (!confirm(`Delete ${id} and its labels?`)) return;
+    try { dataState = await api("/api/data/delete", "", { split, id }); renderData(); toast("Photo deleted"); } catch (e) { toast(e.message, true); }
+  }));
+  const ready = d.test.labelled >= 40;
+  $("trainNote").innerHTML = ready ? "Enough test photos are labelled. Training from this page is the next thing being built."
+    : `Collect and label the test set first: ${d.test.labelled} of at least 40 labelled. Then training from this page is built next: a trial model in the background, scored on your test set, the Wikimedia photos and the synthetic sets, used only when you choose so.`;
+}
+function sessionOk() {
+  const name = $("sessName").value.trim(), note = $("sessNote");
+  if (!name) { note.textContent = "Give the session a name first (one place, one set of documents)."; note.classList.add("err"); $("sessName").focus(); return null; }
+  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+  const other = dsplit === "test" ? "train" : "test";
+  if (dataState && dataState[other].sessions[slug]) { note.textContent = `"${slug}" is already a ${other === "test" ? "test" : "training"} session. Use another name, or add these photos to that set.`; note.classList.add("err"); return null; }
+  note.textContent = "A session is one place and one set of documents. It stays in one set, so the test score stays honest."; note.classList.remove("err");
+  return name;
+}
+async function uploadData(files) {
+  const name = sessionOk(); if (!name || !files.length) return;
+  let ok = 0;
+  for (const f of files) {
+    $("addStatus").innerHTML = `<span class="spin"></span> saving ${ok + 1} of ${files.length}…`;
+    try { dataState = await api("/api/data/add", f, { split: dsplit, session: name, name: f.name || "" }); ok++; }
+    catch (e) { toast(e.message, true); break; }
+  }
+  $("addStatus").textContent = ok ? `${plural(ok, "photo")} added to the ${dsplit === "test" ? "test" : "training"} set. Label them next.` : "";
+  renderData();
+}
+$("dataBtn").onclick = () => go({ v: "data" });
+$("splitSeg").querySelectorAll("button").forEach((b) => (b.onclick = () => { dsplit = b.dataset.s; sessionOk(); renderData(); }));
+$("dWebcam").hidden = !hasWebcamApi(); $("dCamera").hidden = !IS_TOUCH;
+$("dWebcam").onclick = () => { if (sessionOk()) { camTarget = "data"; openOverlayState("webcam"); } };
+$("dCamera").onclick = () => { if (sessionOk()) $("dCam").click(); };
+$("dFiles").onclick = () => { if (sessionOk()) $("dFile").click(); };
+$("dFile").onchange = (e) => { uploadData([...e.target.files]); e.target.value = ""; };
+$("dCam").onchange = (e) => { uploadData([...e.target.files]); e.target.value = ""; };
+function hasWebcamApi() { return !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia); }
+
 /* ---------------- wiring ---------------- */
 const hasWebcam = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
 $("cameraBtn").hidden = !IS_TOUCH; $("webcamBtn").hidden = IS_TOUCH || !hasWebcam;
 $("chooseBtn").onclick = () => $("file").click();
 $("cameraBtn").onclick = () => $("camera").click();
-$("webcamBtn").onclick = () => openOverlayState("webcam");
+$("webcamBtn").onclick = () => { camTarget = "scan"; openOverlayState("webcam"); };
 $("file").onchange = (e) => { addFiles(e.target.files); e.target.value = ""; };
 $("camera").onchange = (e) => { addFiles(e.target.files); e.target.value = ""; };
 $("editBtn").onclick = startEditing;
@@ -1586,8 +1762,9 @@ document.addEventListener("keydown", (e) => {
 });
 window.addEventListener("resize", () => { if (currentView() === "result") draw(); });
 
-history.replaceState({ v: "home" }, "");
-apply({ v: "home" });
+const startState = location.hash === "#data" ? { v: "data" } : { v: "home" };   // the labelling page links back to #data
+history.replaceState(startState, "", location.pathname);
+apply(startState);
 loadSamples();
 </script>
 </body>

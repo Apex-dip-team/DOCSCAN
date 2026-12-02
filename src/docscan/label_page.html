@@ -40,6 +40,7 @@
 <div id="list"></div>
 <div id="stage"><canvas id="cv"></canvas><canvas id="loupe" width="150" height="150"></canvas></div>
 <div id="side">
+  <a id="backApp" href="/" hidden style="display:inline-block;margin-bottom:8px;font-size:13px">← back to docscan</a>
   <h1 id="title">loading…</h1>
   <div class="muted" id="status"></div>
   <p class="muted">Click the 4 corners of each page, starting at the top-left <b>of the text</b>, then clockwise.
@@ -63,7 +64,7 @@ let photos = [], cur = -1, img = null, pages = [], active = 0, scale = 1, off = 
 function msg(t, err) { const m = document.getElementById("msg"); m.textContent = t || ""; m.className = err ? "err" : ""; }
 
 async function loadList() {
-  const r = await (await fetch("/api/photos")).json();
+  const r = await (await fetch("api/photos")).json();
   photos = r.photos;
   document.getElementById("status").textContent = r.out;
   renderList();
@@ -72,7 +73,7 @@ function renderList() {
   const el = document.getElementById("list"); el.innerHTML = "";
   photos.forEach((p, i) => {
     const d = document.createElement("div"); d.className = "item" + (i === cur ? " cur" : "");
-    d.innerHTML = `<img loading="lazy" src="/thumb/${p.id}"><div><div class="name">${p.name}</div>` +
+    d.innerHTML = `<img loading="lazy" src="thumb/${p.id}"><div><div class="name">${p.name}</div>` +
       `<div class="done">${p.done ? (p.n_pages ? p.n_pages + " page(s)" : "no documents") : ""}</div></div>`;
     d.onclick = () => open(i); el.appendChild(d);
   });
@@ -82,9 +83,9 @@ async function open(i) {
   document.getElementById("title").textContent = p.name;
   img = null; pages = [];
   const im = new Image();
-  await new Promise((res, rej) => { im.onload = res; im.onerror = () => rej(new Error("cannot load photo")); im.src = "/img/" + p.id; });
+  await new Promise((res, rej) => { im.onload = res; im.onerror = () => rej(new Error("cannot load photo")); im.src = "img/" + p.id; });
   img = im;
-  const lab = (await (await fetch("/labels/" + p.id)).json()).labels;
+  const lab = (await (await fetch("labels/" + p.id)).json()).labels;
   pages = lab && lab.pages.length ? lab.pages.map(q => ({corners: q.corners, subtype: q.subtype, visibility: q.visibility}))
                                   : [{corners: [], subtype: "note", visibility: "full"}];
   if (lab && lab.empty) msg("saved as: no documents");
@@ -150,7 +151,7 @@ function undo() { const pg = pages[active]; if (pg.corners.length) pg.corners.po
   else if (pages.length > 1) { pages.splice(active, 1); active = pages.length - 1; } draw(); renderPages(); }
 function newPage() { pages.push({corners: [], subtype: "note", visibility: "full"}); active = pages.length - 1; draw(); renderPages(); }
 async function post(body) {
-  const r = await fetch("/labels/" + photos[cur].id, {method: "POST", body: JSON.stringify(body)});
+  const r = await fetch("labels/" + photos[cur].id, {method: "POST", body: JSON.stringify(body)});
   const j = await r.json(); if (!j.ok) { msg(j.error, true); return false; }
   const p = photos[cur]; p.done = !!j.saved; p.n_pages = j.saved ? j.saved.n_pages : 0; return true;
 }
@@ -176,6 +177,7 @@ document.addEventListener("keydown", e => {
   else if (e.key === "n" || e.key === "N") newPage();
 });
 window.addEventListener("resize", () => { if (img) { layout(); draw(); } });
+if (location.pathname.startsWith("/label/")) { const b = document.getElementById("backApp"); b.hidden = false; b.href = "/#data"; }
 loadList().then(() => open(Math.max(0, photos.findIndex(p => !p.done))));
 </script>
 </body>
