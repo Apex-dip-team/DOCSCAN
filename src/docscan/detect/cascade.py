@@ -100,6 +100,24 @@ def _map_trusted(source: str, quad_fit: float, features: Optional[np.ndarray], c
     return is_confident(quad_fit, float(features[names.index("learned_interior")]), cfg)
 
 
+def _is_poor_container(container: Detection, piece: Detection, cfg) -> bool:
+    """The opposite case of _is_piece_of: a larger outline that is NOT a clean quadrilateral
+    (quad_fit < dedup_container_min_fit) holds a clean accepted outline (quad_fit >= that). The poor
+    outline is usually an edge chain that ran from the document into the clutter around it (a huge
+    triangle around a card), so the clean outline inside it is the document."""
+    min_fit = float(cfg.cascade.dedup_container_min_fit)
+    if container.quad_fit >= min_fit or piece.quad_fit < min_fit:
+        return False
+    # only a confident piece: on the real-photo dev set the borderline ones (DL tie-breaker, 0.5-0.7)
+    # were the photo area of a card whose own outline fitted a bit worse
+    if piece.score < float(getattr(cfg.cascade, "dedup_clean_piece_min_score", 0.0)):
+        return False
+    a_p, a_c = quad_area(piece.quad), quad_area(container.quad)
+    if a_p <= 1e-6 or a_c <= a_p:
+        return False
+    return _intersection_area(piece.quad, container.quad) / a_p > float(cfg.cascade.dedup_containment)
+
+
 def decide(cands: Sequence[Candidate], feats: np.ndarray, cfg, model: Optional[dict],
            dl_fn: Optional[Callable[[List[int], np.ndarray], np.ndarray]] = None,
            fit: Optional[np.ndarray] = None) -> List[Detection]:
@@ -191,13 +209,15 @@ def decide(cands: Sequence[Candidate], feats: np.ndarray, cfg, model: Optional[d
     else:
         acc = sorted((d for d in dets if d.accepted), key=lambda d: (-d.score, -d.quad_fit, -quad_area(d.quad)))
     keep_container = bool(getattr(c, "dedup_keep_container", False))
+    clean_piece = bool(getattr(c, "dedup_clean_piece", False))
     kept: List[Detection] = []
     for d in acc:
         dups = [k for k in kept if is_duplicate(d.quad, k.quad, cfg)]
         if not dups:
             kept.append(d)
-        elif keep_container and all(_is_piece_of(k, d, cfg) for k in dups) and \
-                (not use_fit or all(d._fit >= k._fit for k in dups)):
+        elif ((keep_container and all(_is_piece_of(k, d, cfg) for k in dups) and
+               (not use_fit or all(d._fit >= k._fit for k in dups))) or
+              (clean_piece and all(_is_poor_container(k, d, cfg) for k in dups))):
             # (with fit quality) a bigger outline replaces a piece only if it is predicted to fit its
             # document at least as well: a sloppy outline spanning a page and its neighbour contains
             # the page too, and used to win here (the largest source of misses on synthetic val)
@@ -357,6 +377,25 @@ def merge_pieces(scene: np.ndarray, dets: List[Detection], cfg, model, ctx=None)
     return _renumber(dets)
 
 
+def swap_poor_outlines(dets: List[Detection], cfg) -> List[Detection]:
+    """An accepted outline that fits its quad poorly (quad_fit < poor_fit) is replaced by a clean
+    candidate (quad_fit >= clean_fit) at the same place (IoU >= min_iou) that the classifier also
+    trusts (score >= min_score): same document, better corners. Measured on the tuning sets
+    (synth val, val_hard, MIDV dev, wikimedia24): with min_score 0.95 the clean outline matched the
+    label better 18 times, worse 8 times, turned 2 misses into hits and no hit into a miss."""
+    sc = cfg.cascade.outline_swap
+    for d in [d for d in dets if d.accepted and d.quad_fit < float(sc.poor_fit)]:
+        alts = [k for k in dets if k is not d and not k.accepted and k.decided_by != "heuristic"
+                and k.quad_fit >= float(sc.clean_fit) and k.score >= float(sc.min_score)
+                and quad_iou(k.quad, d.quad) >= float(sc.min_iou)]
+        # the replacement must not duplicate another accepted document
+        alts = [k for k in alts if not any(o is not d and o.accepted and is_duplicate(k.quad, o.quad, cfg) for o in dets)]
+        if alts:
+            k = max(alts, key=lambda k: k.score)
+            d.accepted, k.accepted = False, True
+    return _renumber(dets)
+
+
 def _renumber(dets: List[Detection]) -> List[Detection]:
     dets.sort(key=lambda d: (not d.accepted, -quad_area(d.quad)))
     for i, d in enumerate(dets):
@@ -392,6 +431,9 @@ def run_cascade(scene: np.ndarray, cands: Sequence[Candidate], cfg, model="auto"
     mc = getattr(cfg.cascade, "merge", None)
     if mc is not None and bool(mc.enabled) and model is not None and sum(d.accepted for d in dets) >= 1:
         dets = merge_pieces(scene, dets, cfg, model, ctx)
+    sw = getattr(cfg.cascade, "outline_swap", None)
+    if sw is not None and bool(sw.enabled) and model is not None:
+        dets = swap_poor_outlines(dets, cfg)
     if cfg.detect.refine.enabled and any(d.accepted for d in dets):
         # corners of ACCEPTED pages snap to the full-res edges (they come from a downscaled copy);
         # split proposals keep B's geometry: their cut side is not an image edge
