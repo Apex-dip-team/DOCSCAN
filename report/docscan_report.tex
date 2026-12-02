@@ -1,0 +1,423 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,backgrounds,calc}
+\usepackage[hidelinks]{hyperref}
+\usepackage{url}
+\graphicspath{{figs/}}
+
+\begin{document}
+
+\title{DocScan: Multi-Document Detection, Rectification and Binarization from a Single Photograph}
+
+\author{\IEEEauthorblockN{Kummathi Nikhith Reddy}
+\IEEEauthorblockA{International Institute of Information Technology\\Hyderabad, India}
+\and
+\IEEEauthorblockN{Guntesh Singh}
+\IEEEauthorblockA{International Institute of Information Technology\\Hyderabad, India}}
+
+\maketitle
+
+\begin{abstract}
+DocScan takes one ordinary photograph of a desk and returns a clean, flat, black-and-white scan of every document in it. Classical edge maps and a small segmentation network propose page outlines. The network's output is read as separate page regions, and four straight sides are fitted to each region. A three-stage rejection cascade (simple checks, a gradient-boosting classifier, a MobileNetV3 tie-breaker) keeps the real documents. Each kept page is straightened by a homography, its lighting is evened out by background division, it is turned upright, and it is binarized. We train on synthetic desk scenes and on real photographs that we audited for leakage. Detection reaches an F1 of 0.960 on synthetic validation scenes and 0.804 on 3{,}640 held-out real photographs from DocCornerDataset, and finds 17 of 20 documents in 24 hand-labelled Wikimedia Commons photographs, in about one second per photograph on a laptop CPU. Every step can be inspected in a web application.
+\end{abstract}
+
+\begin{IEEEkeywords}
+document detection, perspective rectification, illumination correction, binarization, segmentation, rejection cascade, synthetic data
+\end{IEEEkeywords}
+
+%=====================================================================
+\section{Introduction}
+Phone ``scanner'' apps expect one page against a plain background. Real desks are different: receipts, notes and ID cards lie next to keyboards, books, photographs and blank paper, at any angle, sometimes on top of each other, under uneven lamp light. Getting a clean scan of \emph{every} document from \emph{one} such photograph means solving four problems:
+\begin{enumerate}
+\item \textbf{Finding} an unknown number of four-sided pages whose borders may be faint (white paper on a light desk), covered by another page or a finger, or cut by the edge of the photo;
+\item \textbf{Rejecting} things that look like pages but are not (blank sheets, books, photographs, screens);
+\item \textbf{Straightening} each page into an upright rectangle;
+\item \textbf{Cleaning} it: removing shadows and turning it into black and white without losing faint strokes.
+\end{enumerate}
+
+DocScan solves all four in one pipeline (Fig.~\ref{fig:flow}). Its rule is \emph{propose generously, reject carefully}: cheap operators propose many outlines, and learned models decide which are documents. A web application shows every intermediate step and the reason each outline was kept or rejected.
+
+\textbf{Contributions.} (i) A candidate generator that combines classical edge maps with a learned document map read as separate page regions, with four straight sides fitted to each; (ii) a three-stage rejection cascade; (iii) a binarizer that adapts its window to the text size of each page, compared with four classical methods on held-out DIBCO years; (iv) a synthetic scene generator and a leakage-audited real-photo evaluation; (v) an interactive application that exposes every stage.
+
+%=====================================================================
+\section{Related Work}
+\textbf{Document localisation.} Classical methods detect edges~\cite{canny1986} and look for quadrilaterals, either as simplified closed contours~\cite{douglas1973} or as intersections of straight lines from the Hough transform~\cite{duda1972,tropin2021}. On the ICDAR 2015 SmartDoc benchmark~\cite{burie2015}, a U-Net-like segmentation network beats a carefully engineered Hough detector~\cite{tropin2021}. Learned methods regress the four corners directly~\cite{javed2017} or predict corners and border points in real time on phones, even when a finger hides a corner~\cite{wu2022ldrnet}. Most of this work assumes one document per photo; DocScan looks for several.
+
+\textbf{Binarization and illumination.} A global threshold~\cite{otsu1979} fails under uneven light; local methods adapt the threshold to the mean and spread of a window~\cite{niblack1986,sauvola2000,wolf2002}. The DIBCO competitions~\cite{gatos2009,pratikakis2017} provide pixel-accurate ground truth. Shading can be removed by homomorphic filtering~\cite{oppenheim1968} or by dividing by an estimate of the background.
+
+\textbf{Cascades and learned parts.} Rejection cascades save time by passing only hard cases to stronger stages~\cite{viola2001}. We use gradient boosting~\cite{friedman2001} as the main stage and a MobileNetV3~\cite{howard2019} for hard cases; the document map follows the U-Net design~\cite{ronneberger2015}.
+
+%=====================================================================
+\section{System Overview}
+Fig.~\ref{fig:flow} shows the pipeline. Photos larger than 2000\,px are reduced first, and the search for pages runs on a 1000\,px copy. Kept outlines are mapped back and refined on the full photo. Documents are then processed one at a time, so memory stays at about one page.
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[
+  font=\scriptsize,
+  box/.style={draw=black!70, rounded corners=2pt, align=center, minimum height=11mm, text width=27mm, fill=gray!7},
+  hot/.style={box, fill=red!9, draw=red!60!black},
+  io/.style={box, fill=white, text width=19mm},
+  arr/.style={-{Stealth[length=2mm]}, thick, black!75},
+  node distance=3.2mm and 3.6mm]
+  \node[io] (in) {\textbf{Input photo}\\one desk photo,\\any size};
+  \node[box, right=of in] (pre) {\textbf{Pre-processing}\\$\le$2000\,px scene;\\1000\,px search copy,\\Gaussian blur};
+  \node[box, right=of pre] (maps) {\textbf{Edge \& region maps}\\auto-Canny, strong Canny,\\morph.\ gradient,\\text-free borders, HSV paper};
+  \node[hot, right=of maps] (cand) {\textbf{Candidate outlines}\\map page regions $\to$ 4 sides,\\contours $\to$ 4-gons,\\Hough line pairs, NMS};
+  \node[hot, right=of cand] (casc) {\textbf{Rejection cascade}\\S1 heuristics\\S2 gradient boosting (36 f.)\\S3 MobileNetV3 tie-break};
+  \node[box, below=4mm of maps, text width=27mm, fill=yellow!10] (seg) {\textbf{Learned document map}\\MobileNetV3--U-Net:\\interior + border};
+  \node[box, below=17mm of in, text width=22mm] (post) {\textbf{Post-processing}\\de-duplication,\\piece merging,\\sub-pixel corners};
+  \node[box, right=of post, text width=22mm] (rect) {\textbf{Rectification}\\homography,\\long side $\le$1600\,px};
+  \node[box, right=of rect, text width=22mm] (ill) {\textbf{Illumination}\\background\\division (bgsub)};
+  \node[box, right=of ill, text width=22mm] (ori) {\textbf{Orientation}\\ink profiles\\+ OSD fallback};
+  \node[hot, right=of ori, text width=24mm] (bin) {\textbf{Binarization}\\Otsu, Niblack, Sauvola,\\Wolf, tuned (ours)};
+  \node[io, right=of bin, text width=20mm] (out) {\textbf{Outputs}\\scans, PDF,\\OCR text};
+  \draw[arr] (in) -- (pre); \draw[arr] (pre) -- (maps); \draw[arr] (maps) -- (cand); \draw[arr] (cand) -- (casc);
+  \draw[arr] (pre.south) |- (seg.west); \draw[arr] (seg.east) -| (cand.south);
+  \draw[arr] (casc.south) -- ++(0,-14mm) -| (post.north);
+  \draw[arr] (post) -- (rect); \draw[arr] (rect) -- (ill); \draw[arr] (ill) -- (ori); \draw[arr] (ori) -- (bin); \draw[arr] (bin) -- (out);
+  \begin{scope}[on background layer]
+    \node[draw=black!40, dashed, rounded corners, fit=(pre)(maps)(cand)(casc)(seg), inner sep=2.2mm,
+          label={[font=\scriptsize\itshape, anchor=south east]north east:Detection (all candidates)}] {};
+    \node[draw=black!40, dashed, rounded corners, fit=(rect)(ill)(ori)(bin), inner sep=2.2mm,
+          label={[font=\scriptsize\itshape, anchor=north east]south east:Enhancement (one document at a time)}] {};
+  \end{scope}
+\end{tikzpicture}
+\caption{The DocScan pipeline. Red boxes are the stages analysed most closely. Detection looks at all candidate outlines of the photo; enhancement runs once per kept document.}
+\label{fig:flow}
+\end{figure*}
+
+%=====================================================================
+\section{Method}
+
+\subsection{Candidate Outlines from Edge Maps}
+No single edge detector works on every desk and in every light, so five binary maps are computed on the blurred 1000\,px grey copy $I$ (Fig.~\ref{fig:stages}b--f):
+\begin{itemize}
+\item \emph{auto-Canny}~\cite{canny1986}, with thresholds from the median grey level $m$, capped so that faint paper-on-paper borders survive:
+\begin{equation}
+T_{\mathrm{lo}}=\min\{(1-\sigma)m,\,30\},\quad T_{\mathrm{hi}}=\min\{(1+\sigma)m,\,80\},\quad \sigma=0.33,
+\end{equation}
+followed by a $5\times5$ closing;
+\item \emph{strong Canny} with fixed thresholds $[60,150]$, which keeps page-against-desk borders and drops most desk texture;
+\item the \emph{morphological gradient} $G=(I\oplus B)-(I\ominus B)$ with a $3\times3$ element $B$, binarized by an adaptive mean threshold;
+\item \emph{text-free borders}: a grey closing wider than a pen stroke paints the text over before a low-threshold Canny, so text cannot merge with a page border;
+\item \emph{paper regions}: pixels with low saturation and high value in HSV, $S\le 60 \wedge V \ge \max(140, t_{\mathrm{Otsu}}(V))$, split into one region per page by a marker-controlled watershed~\cite{vincent1991}.
+\end{itemize}
+Every closed outline is simplified with the Douglas--Peucker algorithm~\cite{douglas1973}; four-corner results become candidates. Pairs of straight lines from a Hough transform~\cite{duda1972} add outlines that never close, and pages partly covered by another page get their hidden corner completed. Outlines that are too small, too large or too thin are discarded, near-duplicates are merged, and at most 60 candidates go on.
+
+\subsection{Learned Document Map}
+A small segmentation network (MobileNetV3-small encoder~\cite{howard2019} pre-trained on ImageNet, U-Net style decoder~\cite{ronneberger2015}, about 6\,MB) predicts two maps: the probability that a pixel lies \emph{inside} a document (look-alikes count as background) and the probability that it lies on a document \emph{border}, including the border of a page lying on another page. It is trained with binary cross-entropy plus a soft Dice term on the border, with crop, flip, rotation and colour augmentation. It finds pages that the edge maps miss, such as white paper on a light table (Fig.~\ref{fig:stages}g), and costs about 20\,ms per photograph on a CPU (about 0.1\,s for a wide photo that gets the second look described next).
+
+\emph{Wide photos.} The network sees each photo with its long side at 384\,px, like its 4:3 training scenes (384$\times$288). A modern phone photo is much wider (20:9), so its short side shrinks to about 180\,px, and pages photographed from a little further away become too small for the network to see. For such photos the network takes a second look with the short side at 288\,px. That second map is used only if it is sure of more pages than the first and still contains every page the first one found; otherwise nothing changes. On five of our own photographs of a round table this raised the pages found from 10 to all 15; on our test sets no page found before was lost.
+
+\subsection{Page Regions from the Learned Map}
+\label{sec:mapquads}
+Used as just another edge map, the learned map produced the same fragments as the classical maps: text blocks, one outline around two touching pages, or a page together with the desk in front of it, and the cascade accepted some of them (Fig.~\ref{fig:mapquads}, before). Yet the map already says which pixels belong to which sheet. We therefore read it as separate page regions and fit one quadrilateral to each:
+\begin{enumerate}
+\item \emph{One region per page.} Pixels that are inside a page and not on a border form one ``seed'' per page; the seeds are shrunk slightly so that pages touching at a corner come apart. A watershed~\cite{vincent1991} on the border map grows each seed back to its own edge; between two touching pages it stops on the predicted border.
+\item \emph{Four straight sides.} The map rounds the corners of a page, so the corners are not taken from a simplified polygon. Instead, every point of the region's outline is given to its nearest side, each side is re-fitted as a straight line (least squares, ignoring the points near the corners and then the outliers), and the corners become the intersections of neighbouring sides. A few iterations of this ``k-lines'' fit converge. Outline points on the photo's edge count as a side, so a page cut by the frame gives the outline of its visible part.
+\item \emph{Drop outlines that contradict the map.} A region is \emph{sure} when its quadrilateral matches it closely (IoU $\ge0.95$) and the map is confident inside it. Edge-map outlines are dropped when they are a \emph{piece} of a sure page, hold \emph{two} sure pages at once, or hold a sure page plus a stretch of desk. The last rule is skipped when every side of the outline has clear colour contrast, because the map sometimes leaves an ID card's portrait out of the card. Where the map is not sure of anything, nothing is dropped, and the edge maps remain the fallback.
+\end{enumerate}
+On the tuning sets the first two rules never removed the best outline of a document, and with the contrast check neither did the third. The added cost is about 0.04\,s per photograph.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{mapquads.png}
+\caption{Page regions on two of our desk photographs. Desk~A, before: among the candidates (white: contours, blue: Hough) is one outline around both pages, and the cascade keeps it as a single document. The learned map, read as page regions (one colour per page, with its fitted quadrilateral), separates the two pages; after the change the candidates contain one quadrilateral per page (orange) and both pages are kept. Desk~B: before, one outline holds the page together with the desk and the floor; after, both pages, including the one cut by the frame, are kept with exact outlines.}
+\label{fig:mapquads}
+\end{figure*}
+
+\subsection{Rejection Cascade}
+Each candidate is described by 36 features computed on a straightened thumbnail: shape (aspect ratio, area, how well it fits four sides), edges and texture, text-likeness (ink fraction, character-like components, regular text rows), colour, the contrast across its border, and the learned map's support inside, on and just outside the outline.
+
+\emph{Stage 1} throws out impossible outlines (wrong size, aspect ratio above 5, blank paper). \emph{Stage 2}, a histogram gradient-boosting classifier~\cite{friedman2001,pedregosa2011}, outputs $p_{\mathrm{ml}}$: outlines with $p_{\mathrm{ml}}\ge0.90$ are kept and those with $p_{\mathrm{ml}}\le0.60$ rejected. \emph{Stage 3} decides the unsure ones in between: a frozen MobileNetV3-small embedding of the crop, together with $p_{\mathrm{ml}}$, goes into a logistic regression trained on unsure training candidates.
+
+\emph{Pages the map is sure of.} The tie-breaker tends to reject real documents (Section~\ref{sec:cascade}). So an outline that comes from a sure page region (Section~\ref{sec:mapquads}) and lands in the unsure band is kept without asking it. On our desk photographs this kept two pages cut by the frame that the tie-breaker had rejected (0.30 and 0.45) although the map had found them exactly.
+
+\subsection{Post-processing}
+Kept outlines that overlap strongly are de-duplicated by score; a piece lying inside a larger, clean kept outline gives way to it; two kept halves of one page are merged when together they form a clean quadrilateral, unless the map is sure they are two pages. Finally, each side of every kept outline is moved onto the strongest nearby edge of the full-resolution photo (24 gradient profiles per side, robust line fit), and the corners are recomputed.
+
+\subsection{Rectification}
+For a kept quadrilateral with corners $\mathbf{p}_1..\mathbf{p}_4$, the output width and height are the longer of the two opposite sides (long side at most 1600\,px). The homography $\mathbf{H}$ that maps the corners to this rectangle, $\mathbf{x}'\sim\mathbf{H}\mathbf{x}$, is solved from the four correspondences, and the page is resampled with cubic interpolation.
+
+\subsection{Illumination Correction}
+The page is divided by an estimate of the bare paper. The background $B$ is estimated on a 512\,px copy: a $9\times9$ grey dilation removes the text, and a median filter of size $0.125\min(h,w)$ smooths what is left. The corrected page is
+\begin{equation}
+J = 255\cdot \frac{I}{B}\,,
+\end{equation}
+followed by a 1--99\,\% contrast stretch. Homomorphic filtering~\cite{oppenheim1968} with $H(u,v)=(\gamma_H-\gamma_L)\big(1-e^{-cD^2(u,v)/D_0^2}\big)+\gamma_L$, $\gamma_L=0.5$, $\gamma_H=1.5$, is available as an alternative.
+
+\subsection{Orientation}
+The detector cannot know which side of a page is up. Lines of text give a periodic row profile of ink; if the column profile is clearly stronger, the page is turned by $90^\circ$. Up and down are told apart by comparing the ink just above and just below the line of lowercase letters (ascenders versus descenders). When either cue is unsure, Tesseract's orientation detection~\cite{smith2007} gives a second opinion.
+
+\subsection{Binarization}
+Five methods are offered. Otsu~\cite{otsu1979} picks the global threshold that maximises the between-class variance $\sigma_B^2(t)=\omega_0\omega_1(\mu_0-\mu_1)^2$. With local mean $m$ and standard deviation $s$, Niblack~\cite{niblack1986} uses $T=m-ks$, Sauvola~\cite{sauvola2000} $T=m\,[1+k(s/R-1)]$ with $R=128$, and Wolf--Jolion~\cite{wolf2002} $T=(1-k)m+kM+k\frac{s}{R}(m-M)$, with $M$ the page minimum and $R$ the largest local deviation. Their parameters were grid-searched on DIBCO 2009--2013 only.
+
+\emph{Tuned} (ours) adapts Sauvola to each page: it estimates the text height $h$ from the connected components, runs Sauvola ($k=0.4$) with windows of $0.35h$, $0.7h$ and $1.4h$, takes a per-pixel majority vote, and removes specks smaller than $0.02h^2$. On faint pages it switches to Wolf--Jolion, and thin lines along the crop border (desk left by a slightly loose outline) are erased.
+
+\subsection{Web Application}
+A browser application (Fig.~\ref{fig:app}) runs the pipeline locally. Photos can be dropped, pasted, taken with a phone or a webcam, or processed in batches. Each page can be compared before and after, viewed with all five binarizations, re-binarized with adjustable settings, read with Tesseract~\cite{smith2007} and saved into one searchable PDF. An ``under the hood'' view shows the edge maps, the learned map and its page regions, every candidate, and the reason each one was kept or rejected; outlines can be corrected by dragging their corners. A photo check warns about blur, dim light and glare.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{app_table.png}
+\caption{The web application on one of our photographs of a round table: three pages found in 2.35\,s, with the second page shown after illumination correction.}
+\label{fig:app}
+\end{figure}
+
+%=====================================================================
+\section{Datasets}
+\begin{table}[t]
+\caption{Data used for training (T), tuning (V) and testing (E)}
+\label{tab:data}
+\centering
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}llr@{}}
+\toprule
+Set & Content & Size \\
+\midrule
+Synthetic train (T) & generated desk scenes & 3000 \\
+Synthetic hard (T) & handwriting, stacks, cards, screens & 1500 \\
+Synthetic val / hard / clip (V) & as above; clip: pages cut by frame & 150 / 150 / 149 \\
+Synthetic close-up val / test & 1--3 large pages & 150 / 150 \\
+DocCorner train (T) & real photos, leakage-audited & 22{,}188 \\
+DocCorner val / test (V/E) & de-duplicated against train & 1{,}747 / 3{,}640 \\
+MIDV-500 train clips (T) & ID cards, train types only & 2{,}100 \\
+MIDV-500 dev / test (V/E) & clutter frames, unseen types & per split \\
+DIBCO 2009--13 / 14--19 & binarization tuning / test & 60 test images \\
+Wikimedia24 (E) & 24 real photos, hand-labelled & 20 req.\ docs \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:data} lists all data. \textbf{Synthetic scenes.} The generator builds 1600$\times$1200 scenes with 1--5 documents (rendered notes and receipts with known text, and ID cards from MIDV-500 templates~\cite{arlazarov2019}) and 0--6 look-alikes (blank and ruled paper, folders, books, photographs, devices) on desk textures from the Describable Textures Dataset~\cite{cimpoi2014} or on procedural desks. One camera homography per scene adds perspective; shadows, lighting gradients, glare, blur, noise and JPEG compression add variety. Scenes come in three overlap tiers: T0 without overlap, T1 with up to 20\% of the smaller document covered, and T2 with 20--50\%. A ``hard'' profile adds handwriting, paper stacks, light desks, business cards, screens and plastic cards, and a ``clip'' set crops scenes so that pages are cut by the frame. Splits never share a template or a texture.
+
+\textbf{Real photographs and leakage control.} DocCornerDataset~\cite{doccorner} supplies real photographs with one labelled document each. Making it a fair test needed three audits: (i) its MIDV-500 frames carry no card-type or clip information and could be our own MIDV test photographs, so all are excluded; (ii) about 25\% of its test and 60\% of its validation photographs are near-copies of training photographs (found by comparing small grey thumbnails over all flips and quarter turns) and are removed; (iii) two of its sources re-use MIDV-500 frames of our validation and test card types and are excluded entirely. Wikimedia24 consists of 24 openly licensed Wikimedia Commons photographs (receipts, tickets, cards, passports, letters, cluttered desks) labelled with our own labelling tool; documents less than half visible are optional.
+
+%=====================================================================
+\section{Evaluation Protocol}
+A detection is correct if it is matched one-to-one (Hungarian assignment~\cite{kuhn1955}) to a required ground-truth document with quadrilateral IoU $\ge0.5$; precision, recall and F1 follow. Corner error is the mean corner distance divided by the ground-truth diagonal. \emph{Candidate recall} is the share of required documents matched by any candidate, the ceiling for the cascade. Rectified pages are compared with the clean template by SSIM~\cite{wang2004}; binarization is scored by F-measure against DIBCO ground truth; Tesseract's character error rate (CER) is measured after each stage. 95\% confidence intervals use 1000 bootstrap resamples~\cite{efron1993}. Choices were made on validation sets; test sets were run once. All numbers come from the current models on one laptop CPU with four worker processes.
+
+%=====================================================================
+\section{Results}
+
+\subsection{Detection}
+\begin{table}[t]
+\caption{Detection at IoU $\ge 0.5$ (current models)}
+\label{tab:det}
+\centering
+\setlength{\tabcolsep}{2.6pt}
+\begin{tabular}{@{}lrcccr@{}}
+\toprule
+Set & Scenes & P & R & F1 [95\% CI] & Cand.\,R \\
+\midrule
+Synth.\ val & 150 & .961 & .959 & .960 [.943, .975] & .983 \\
+\quad tier T0 / T1 / T2 & 81/48/21 & & & .984 / .979 / .811 & \\
+Synth.\ hard & 150 & .965 & .930 & .947 [.927, .966] & .977 \\
+Synth.\ close-up val & 150 & .920 & .875 & .897 [.858, .936] & .986 \\
+Synth.\ close-up test & 150 & .952 & .859 & .903 [.860, .939] & .950 \\
+Synth.\ clip (cut pages) & 149 & .899 & .861 & .880 [.844, .916] & .958 \\
+\midrule
+DocCorner test (real) & 3640 & .790 & .819 & .804 [.791, .818] & .957 \\
+Wikimedia24 (real) & 24 & .850 & .850 & .850 [.686, .976] & 1.000 \\
+MIDV-500 dev / test$^\dagger$ & -- & & & .882 / .678 & \\
+\bottomrule
+\multicolumn{6}{@{}l}{\footnotesize $^\dagger$measured by the second author before the page regions were added.}
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:det} summarises detection. Without overlap the detector is nearly perfect (F1 0.984, corner error 1.3\% of the diagonal); it stays strong with light overlap (T1: 0.979) and is weakest when pages cover each other heavily (T2: 0.811, corner error 7.8\%). Pages cut by the frame remain the hardest synthetic case. On 3{,}640 real DocCorner test photographs the F1 is 0.804, and on Wikimedia24 the system finds 17 of the 20 required documents with 3 false positives (Fig.~\ref{fig:real}). The median time is 1.27\,s per synthetic scene and 0.46\,s per DocCorner photograph, using at most 0.84\,GB per worker process.
+
+The system also works on documents held up in front of a webcam (Fig.~\ref{fig:handheld}): the page is found despite the fingers on it and the busy room behind it, and the straightened, evenly lit page is readable.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{stages.png}
+\caption{What the candidate search sees on a synthetic validation scene: (a) input; (b)--(f) the five classical maps (black = possible border or paper); (g) the learned interior (heat) and border (white) maps; (h) all candidate outlines (orange: page regions of the learned map, white: contours, blue: Hough); (i) the documents kept by the cascade (red). The blank sheets and the photograph are rejected.}
+\label{fig:stages}
+\end{figure*}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{real_results.png}
+\caption{Results on real Wikimedia Commons photographs (credits in the Appendix): detected outlines, the straightened page and the tuned binarization.}
+\label{fig:real}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{app_handheld.png}
+\caption{A page held up in front of a webcam, in a room with people and lights behind it: found with score 0.98, straightened and evenly lit.}
+\label{fig:handheld}
+\end{figure}
+
+\subsection{What Each Design Decision Changed}
+Table~\ref{tab:ablation} lists the measured effect of the main decisions made during development, each compared on the same evaluation set. Reading the learned map as page regions improved every set: on synthetic close-up and cut-page scenes F1 rose by 0.055 and 0.044, and on the 3{,}640 real DocCorner test photographs from 0.796 to 0.804. Outlines also became tighter: the mean corner error on Wikimedia24 fell from 5.0\% to 3.2\% of the diagonal.
+
+\begin{table}[t]
+\caption{Development ablations (paired, same evaluation set)}
+\label{tab:ablation}
+\centering
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Change & Metric & Before $\to$ after \\
+\midrule
+Hough on every edge map & T1 cand.\ recall & 0.70 $\to$ 0.76 \\
+DL tie-breaker on & val F1 & 0.849 $\to$ 0.863$^a$ \\
+Learned map + hard data & val / hard F1 & .864 / .796 $\to$ .966 / .944 \\
+\quad + piece merging & close-up / clip F1 & .843 / .782 $\to$ .945 / .853 \\
+Orientation cues & pages upright & 84.0\% $\to$ 88.3\% \\
+OSD second opinion & pages upright & 87.5\% $\to$ 90.5\% \\
+Real-photo retraining & Wikimedia found/FP & 13/8 $\to$ 17/3 \\
+\quad (same) & DocCorner test F1 & 0.479 $\to$ 0.796 \\
+Map read as page regions & val / hard F1 & .944 / .925 $\to$ .960 / .947 \\
+\quad (same) & close-up / clip F1 & .842 / .836 $\to$ .897 / .880 \\
+\quad (same) & DocCorner test F1 & 0.796 $\to$ 0.804$^b$ \\
+Second look at wide photos & our round table & 10 $\to$ 15 of 15 pages \\
+\bottomrule
+\multicolumn{3}{@{}l}{\footnotesize 95\% CI of the difference: $^a$$[+0.005, +0.024]$, $^b$$[+0.003, +0.013]$.}
+\end{tabular}
+\end{table}
+
+\subsection{The Rejection Cascade}
+\label{sec:cascade}
+Most decisions are easy: on synthetic validation candidates the boosting stage is right 98.6\% of the time (4{,}637 decisions) and on DocCorner 99.1\% (127{,}079). The hard cases are the unsure ones handed to the tie-breaker, which it decides correctly 91\% of the time. Over 1{,}102 unsure candidates from four labelled sets it corrects 214 decisions of the boosting stage and reverses 100 correct ones, and removing it lowers F1 on every tuning set, so it helps on average. But it leans towards rejection: among true documents in the unsure band it rejects 70 that stage~2 would have kept and rescues only 44. These figures were measured before the page regions were added; since then, pages the map is sure of no longer depend on the tie-breaker.
+
+\subsection{Rectification and Orientation}
+With detected outlines, straightened pages reach a median SSIM of 0.744 against the clean templates (0.774 for fully visible pages, 0.655 for partly covered ones) and a median remaining skew of $0.58^\circ$; before the page regions these were 0.698 and $1.24^\circ$. With the ground-truth outlines instead, the median SSIM is 0.842, so about 40\% of the remaining error still comes from the corner positions. After orientation, 90.5\% of the pages are upright (94.5\% with ground-truth outlines); notes (93.1\%) are easier than all-capital receipts (86.8\%).
+
+\subsection{Illumination and Binarization}
+\begin{table}[t]
+\caption{Binarization F-measure (\%) on held-out DIBCO 2014--2019 (60 images). ``tb'': textbook parameters; ``grid'': grid search on DIBCO 2009--2013 with bgsub input. Columns: illumination correction applied first.}
+\label{tab:dibco}
+\centering
+\setlength{\tabcolsep}{2.2pt}
+\resizebox{\columnwidth}{!}{\begin{tabular}{@{}lcccccc@{}}
+\toprule
+ & \multicolumn{2}{c}{Clean} & \multicolumn{3}{c}{Uneven light} & Faded \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-6}\cmidrule(lr){7-7}
+Method & none & bgsub & none & bgsub & homom. & bgsub \\
+\midrule
+Otsu & 76.2 & 78.8 & 28.8 & 78.1 & 38.3 & 75.6 \\
+Niblack (tb / grid) & 40.1 / 76.7 & 40.0 / 78.6 & 41.0 / 60.1 & 40.0 / 77.8 & 35.6 / 70.9 & 35.3 / 75.9 \\
+Sauvola (tb / grid) & 77.5 / 61.0 & 77.9 / 82.9 & 76.6 / 54.3 & 77.8 / 82.6 & 75.6 / 64.4 & 56.5 / 64.1 \\
+Wolf (tb / grid) & 80.3 / 80.8 & 81.3 / 82.4 & \textbf{79.3} / 77.9 & 81.1 / 82.2 & 79.7 / \textbf{80.1} & 78.0 / 79.2 \\
+Tuned (fixed / grid) & \textbf{81.1} / 72.8 & 78.6 / \textbf{83.2} & 78.9 / 73.7 & 78.5 / \textbf{83.0} & 78.1 / 77.1 & 75.2 / \textbf{80.2} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+Table~\ref{tab:dibco} separates the two cleaning steps. \emph{Illumination correction} matters most under uneven light: background division lifts Otsu from 28.8 to 78.1, while homomorphic filtering helps far less. \emph{Binarization}: on background-divided input, which is what the pipeline uses, our tuned method is the best of the five in all three conditions (83.2 clean, 83.0 uneven, 80.2 faded), but its lead over grid-searched Sauvola and Wolf is small (on clean pages a tie within the confidence interval). Its clearest advantage is robustness: Sauvola collapses on faded ink (64.1), which the switch to Wolf--Jolion avoids. Fig.~\ref{fig:bin} shows an example.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{binarize.png}
+\caption{A held-out DIBCO 2016 page with synthetic shading (top left), the background-divided page (bottom left) and four binarizations with their F-measure against the DIBCO ground truth.}
+\label{fig:bin}
+\end{figure}
+
+\subsection{OCR as an End-to-End Check}
+\begin{table}[t]
+\caption{Tesseract character error rate after each stage (synthetic val, 398 matched notes/receipts)}
+\label{tab:ocr}
+\centering
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Stage & Mean CER [95\% CI] & Median \\
+\midrule
+Axis-aligned crop of the outline & 0.760 [0.731, 0.789] & 0.832 \\
+Rectified & 0.457 [0.415, 0.499] & 0.335 \\
+Illumination-corrected & \textbf{0.445} [0.404, 0.486] & \textbf{0.307} \\
+Binarized: tuned (ours) & 0.475 [0.435, 0.516] & 0.390 \\
+Binarized: Otsu / Sauvola & 0.481 / 0.482 & 0.396 / 0.419 \\
+Binarized: Niblack / Wolf & 0.486 / 0.486 & 0.419 / 0.414 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Straightening is the step that matters most for reading the text (CER 0.760 $\to$ 0.457), and illumination correction helps further (0.445, Table~\ref{tab:ocr}). Binarizing before OCR does \emph{not} help, because Tesseract does its own thresholding and benefits from the grey levels; the black-and-white page is for people, printing and file size. The CER is high overall because the synthetic pages are small in the 1600$\times$1200 scenes and use short, random words.
+
+\subsection{Robustness to Low Light}
+We darkened every Wikimedia24 photograph in linear light to 35\%, 15\% and 7\% of its exposure and added sensor noise. Without any correction the detector still finds 18, 18 and 18 of the 20 documents (17 at full exposure), because its thresholds adapt to each photograph. Brightening the dark photographs first does not help (auto-levels: 16, 15 and 12; CLAHE: 17 at every level), because the amplified noise creates outlines and features the classifier has not seen (Fig.~\ref{fig:dark}). We therefore add no brightness correction.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.9\columnwidth]{darkness.pdf}
+\caption{Documents found on Wikimedia24 as the exposure is reduced, without and with brightness correction before detection (20 required documents; differences of one or two are within noise for a set this small).}
+\label{fig:dark}
+\end{figure}
+
+%=====================================================================
+\section{Limitations}
+\textbf{Sheets lying edge to edge.} When several sheets lie in a column on a white desk (Fig.~\ref{fig:limit}), the edge maps trace one long outline around all of them, and the classifier keeps it (score 0.93). The learned map does separate two of the sheets, but white paper on a white desk blurs its regions, so they are not clean enough to count as sure, and the cascade rejects them; the other pages on the desk are not found at all.
+
+\textbf{Pages the map cannot see.} The page regions are only as good as the learned map. Where the map sees little, for example a white page held against a white wall, or an ID card inside a card holder, the system falls back to the edge maps and to the cautious tie-breaker, and such pages can be missed or outlined too loosely. Retraining the map on such photographs is the most direct fix.
+
+\textbf{Synthetic versus real.} Synthetic scores (F1 0.96) are clearly higher than real ones (0.804 on DocCorner). DocCorner labels only one document per photograph, so real but unlabelled paper counts as a false positive, and Wikimedia24 is small (95\% CI of F1 [0.69, 0.98]).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{limit_column.png}
+\caption{A remaining failure: three sheets lying edge to edge are kept as one tall page, and the other pages on the white desk are missed.}
+\label{fig:limit}
+\end{figure}
+
+%=====================================================================
+\section{Lessons Learned}
+\textbf{Leakage hides in public data.} Three separate leaks between public training data and our test photographs were found only by explicit audits.
+\textbf{Use a learned output for what it predicts.} The document map separated touching pages correctly from the start, but as long as we used it as just another edge map, that information was lost; reading it as page regions helped more than any rule added after the cascade.
+\textbf{Measure before changing, and look at the pictures.} Several ideas that looked good on single photos (brightness correction, extending pages past the frame, extra rules after the cascade) were neutral or harmful when measured with confidence intervals, and they remain switched off. Every change was also checked by eye on real photographs, including our own.
+
+%=====================================================================
+\section{Conclusion and Future Work}
+DocScan detects, straightens, cleans and binarizes several documents from one photograph in about one second on a laptop CPU, reaching F1 0.960 on synthetic validation scenes and 0.804 on 3{,}640 held-out real photographs, and every stage can be inspected in a web application. Since the page regions turn a better learned map directly into better outlines, the next step is to retrain the map on more real photographs, especially hand-held pages, white-on-white scenes and sheets lying edge to edge, collected with the application's own data screen; the second step is to retrain the tie-breaker on real unsure candidates.
+
+\section*{Author Contributions}
+G.~Singh designed and trained the detection side: candidate generation, features, the rejection cascade and tie-breaker, the learned document map, the synthetic generator, the MIDV-500 data and its leakage check, the orientation step, and the retraining with real photographs. K.~N.~Reddy designed the enhancement and evaluation side: rectification, illumination correction, the binarization methods, the overlap stage, the pipeline and benchmark, the DIBCO experiments, the DocCorner export and its de-duplication, the labelling tool, the web application, and the page regions read from the learned map. Both authors reviewed each other's results.
+
+\section*{Acknowledgment}
+We thank the creators of MIDV-500, DIBCO, the Describable Textures Dataset and DocCornerDataset, and the Wikimedia Commons photographers whose openly licensed photographs we used for testing (Appendix).
+
+\bibliographystyle{IEEEtran}
+\begin{thebibliography}{99}
+\bibitem{canny1986} J.~Canny, ``A computational approach to edge detection,'' \emph{IEEE Trans. Pattern Anal. Mach. Intell.}, vol.~8, no.~6, pp.~679--698, 1986.
+\bibitem{douglas1973} D.~H. Douglas and T.~K. Peucker, ``Algorithms for the reduction of the number of points required to represent a digitized line or its caricature,'' \emph{Cartographica}, vol.~10, no.~2, pp.~112--122, 1973.
+\bibitem{duda1972} R.~O. Duda and P.~E. Hart, ``Use of the Hough transformation to detect lines and curves in pictures,'' \emph{Commun. ACM}, vol.~15, no.~1, pp.~11--15, 1972.
+\bibitem{tropin2021} D.~Tropin, A.~Ershov, D.~Nikolaev, and V.~Arlazarov, ``Advanced Hough-based method for on-device document localization,'' \emph{Computer Optics}, vol.~45, no.~5, pp.~702--712, 2021, arXiv:2106.09987.
+\bibitem{burie2015} J.-C. Burie \emph{et al.}, ``ICDAR2015 competition on smartphone document capture and OCR (SmartDoc),'' in \emph{Proc. ICDAR}, 2015, pp.~1161--1165.
+\bibitem{javed2017} K.~Javed and F.~Shafait, ``Real-time document localization in natural images by recursive application of a CNN,'' in \emph{Proc. ICDAR}, 2017.
+\bibitem{wu2022ldrnet} H.~Wu, H.~Qian, H.~Wu, and A.~van Moorsel, ``LDRNet: Enabling real-time document localization on mobile devices,'' in \emph{Proc. ECML PKDD Workshops}, 2022, arXiv:2206.02136.
+\bibitem{otsu1979} N.~Otsu, ``A threshold selection method from gray-level histograms,'' \emph{IEEE Trans. Syst., Man, Cybern.}, vol.~9, no.~1, pp.~62--66, 1979.
+\bibitem{niblack1986} W.~Niblack, \emph{An Introduction to Digital Image Processing}. Englewood Cliffs, NJ: Prentice-Hall, 1986.
+\bibitem{sauvola2000} J.~Sauvola and M.~Pietik{\"a}inen, ``Adaptive document image binarization,'' \emph{Pattern Recognit.}, vol.~33, no.~2, pp.~225--236, 2000.
+\bibitem{wolf2002} C.~Wolf, J.-M. Jolion, and F.~Chassaing, ``Text localization, enhancement and binarization in multimedia documents,'' in \emph{Proc. ICPR}, 2002, pp.~1037--1040.
+\bibitem{gatos2009} B.~Gatos, K.~Ntirogiannis, and I.~Pratikakis, ``ICDAR 2009 document image binarization contest (DIBCO 2009),'' in \emph{Proc. ICDAR}, 2009, pp.~1375--1382.
+\bibitem{pratikakis2017} I.~Pratikakis, K.~Zagoris, G.~Barlas, and B.~Gatos, ``ICDAR2017 competition on document image binarization (DIBCO 2017),'' in \emph{Proc. ICDAR}, 2017, pp.~1395--1403.
+\bibitem{oppenheim1968} A.~V. Oppenheim, R.~W. Schafer, and T.~G. Stockham, ``Nonlinear filtering of multiplied and convolved signals,'' \emph{Proc. IEEE}, vol.~56, no.~8, pp.~1264--1291, 1968.
+\bibitem{viola2001} P.~Viola and M.~Jones, ``Rapid object detection using a boosted cascade of simple features,'' in \emph{Proc. CVPR}, 2001, pp.~I-511--I-518.
+\bibitem{friedman2001} J.~H. Friedman, ``Greedy function approximation: A gradient boosting machine,'' \emph{Ann. Statist.}, vol.~29, no.~5, pp.~1189--1232, 2001.
+\bibitem{howard2019} A.~Howard \emph{et al.}, ``Searching for MobileNetV3,'' in \emph{Proc. ICCV}, 2019, pp.~1314--1324.
+\bibitem{ronneberger2015} O.~Ronneberger, P.~Fischer, and T.~Brox, ``U-Net: Convolutional networks for biomedical image segmentation,'' in \emph{Proc. MICCAI}, 2015, pp.~234--241.
+\bibitem{vincent1991} L.~Vincent and P.~Soille, ``Watersheds in digital spaces: An efficient algorithm based on immersion simulations,'' \emph{IEEE Trans. Pattern Anal. Mach. Intell.}, vol.~13, no.~6, pp.~583--598, 1991.
+\bibitem{pedregosa2011} F.~Pedregosa \emph{et al.}, ``Scikit-learn: Machine learning in Python,'' \emph{J. Mach. Learn. Res.}, vol.~12, pp.~2825--2830, 2011.
+\bibitem{smith2007} R.~Smith, ``An overview of the Tesseract OCR engine,'' in \emph{Proc. ICDAR}, 2007, pp.~629--633.
+\bibitem{arlazarov2019} V.~V. Arlazarov, K.~Bulatov, T.~Chernov, and V.~L. Arlazarov, ``MIDV-500: A dataset for identity document analysis and recognition on mobile devices in video stream,'' \emph{Computer Optics}, vol.~43, no.~5, pp.~818--824, 2019.
+\bibitem{cimpoi2014} M.~Cimpoi, S.~Maji, I.~Kokkinos, S.~Mohamed, and A.~Vedaldi, ``Describing textures in the wild,'' in \emph{Proc. CVPR}, 2014, pp.~3606--3613.
+\bibitem{doccorner} ``DocCornerDataset,'' Hugging Face Datasets, \url{https://huggingface.co/datasets/mapo80/DocCornerDataset}, accessed Dec.~2026.
+\bibitem{kuhn1955} H.~W. Kuhn, ``The Hungarian method for the assignment problem,'' \emph{Naval Res. Logist. Q.}, vol.~2, pp.~83--97, 1955.
+\bibitem{wang2004} Z.~Wang, A.~C. Bovik, H.~R. Sheikh, and E.~P. Simoncelli, ``Image quality assessment: From error visibility to structural similarity,'' \emph{IEEE Trans. Image Process.}, vol.~13, no.~4, pp.~600--612, 2004.
+\bibitem{efron1993} B.~Efron and R.~J. Tibshirani, \emph{An Introduction to the Bootstrap}. New York: Chapman \& Hall, 1993.
+\end{thebibliography}
+
+\appendix[Image Credits]
+The Wikimedia Commons photographs shown in Fig.~\ref{fig:real} are r01 ``Grocery Store Receipt in Vienna'' (public domain); r13 ``PSTW Jimmy Wang's business cards on the table 20230708'' (CC BY-SA 4.0); r18 ``011 Shinkansen train ticket from Kyoto to Tokyo'' (CC BY 3.0); r20 ``Ryhope East to Seaham Colliery train ticket'' (CC BY-SA 4.0). All other photographs (Figs.~\ref{fig:mapquads}, \ref{fig:app}, \ref{fig:handheld} and \ref{fig:limit}) are our own. The DIBCO page in Fig.~\ref{fig:bin} is from the DIBCO 2016 test set.
+
+\end{document}
