@@ -173,6 +173,44 @@ def test_piece_inside_container(cfg, keep_container, container_fit, winner):
     assert np.allclose(acc[0].quad, (half if winner == "piece" else q))
 
 
+@pytest.mark.parametrize("clean_piece,piece_p,winner", [
+    (False, 0.95, "container"),  # default: the higher score wins
+    (True, 0.95, "piece"),       # a confident clean outline beats the poor outline around it
+    (True, 0.85, "container"),   # ... but not a borderline one (the photo area of a card)
+])
+def test_clean_piece_beats_poor_container(cfg, clean_piece, piece_p, winner):
+    from docscan.detect.cascade import decide
+    scene, cand = _scene_with(render_text_page(get_rng(9), (420, 600), "note")[0])
+    q = cand.quad
+    c = q.mean(0)
+    big = order_quad(c + (q - c) * 1.25)  # an edge chain that ran past the page into the desk
+    piece = Candidate(0, q, None, "contour", quad_area(q), 1.0)
+    container = Candidate(1, big, None, "contour", quad_area(big), 0.5)
+    feats = np.stack([extract_features(scene, k, cfg) for k in (piece, container)])
+    cfg.cascade.dedup_keep_container = True
+    cfg.cascade.dedup_clean_piece = clean_piece
+    dets = decide([piece, container], feats, cfg, {"model": _Seq([piece_p, 0.97]), "feature_names": list(FEATURE_NAMES)})
+    acc = [d for d in dets if d.accepted]
+    assert len(acc) == 1
+    assert np.allclose(acc[0].quad, (q if winner == "piece" else big))
+
+
+@pytest.mark.parametrize("cand_score,swapped", [(0.97, True), (0.5, False)])
+def test_swap_poor_outline_for_trusted_clean_one(cand_score, swapped):
+    from docscan.detect.cascade import swap_poor_outlines
+    from docscan.types import Detection
+    cfg = load_config()
+    sq = np.array([[100, 100], [400, 100], [400, 300], [100, 300]], np.float32)
+    wedge = np.array([[100, 100], [400, 100], [430, 360], [100, 300]], np.float32)  # one corner pulled out
+    poor = Detection(det_id=0, quad=wedge, score=0.99, accepted=True, decided_by="ml", source="contour", quad_fit=0.6)
+    clean = Detection(det_id=1, quad=sq, score=cand_score, accepted=False, decided_by="ml", source="contour", quad_fit=1.0)
+    out = swap_poor_outlines([poor, clean], cfg)
+    acc = [d for d in out if d.accepted]
+    assert len(acc) == 1
+    assert np.allclose(acc[0].quad, sq if swapped else wedge)
+    assert [d.det_id for d in out] == [0, 1]
+
+
 def test_container_replaces_several_pieces(cfg):
     """Two pieces (left and right third) inside one clean outline: both give way to it."""
     from docscan.detect.cascade import decide

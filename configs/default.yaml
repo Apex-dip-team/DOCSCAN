@@ -130,6 +130,24 @@ cascade:
   dedup_container_min_fit: 0.9      # ... if that outline fits a quad this well, and at least as well as
                                      # the piece (two touching pages merged into one outline fit worse)
   dedup_container_score_margin: 0.05 # ... and scores at least the piece's score minus this
+  dedup_clean_piece: false           # the reverse: a clean accepted outline inside a POOR one (fit below
+                                     # dedup_container_min_fit) wins over it (an edge chain around a card).
+                                     # OFF: tuning sets said yes (paired: MIDV dev +0.010, CI +0.001..+0.023,
+                                     # score bar chosen on dev; val_hard +0.005; synth val +0.001), the held-out
+                                     # check said no: MIDV test -0.013 (CI -0.031..+0.000; 3 frames worse, none
+                                     # better: the clean "piece" was a passport page / card photo area), synth
+                                     # test +0.001, doccorner_test_clean +0.005
+  dedup_clean_piece_min_score: 0.9   # ... only if the piece itself scores at least this (without the bar:
+                                     # dev -0.001, borderline pieces were the photo area of a card)
+  outline_swap:                      # a poorly fitting accepted outline -> a clean trusted candidate at the same place
+    enabled: false                   # OFF: no detection change on top of dedup_clean_piece (synth val /
+                                     # val_hard / dev / wikimedia24 identical); alone: dev +0.006, corner error
+                                     # synth val 0.0384 -> 0.0368. Outline study (634 tuning scenes, score >= 0.95):
+                                     # 18 outlines better, 8 worse, 2 misses -> hits, 0 hits -> misses
+    poor_fit: 0.9                    # accepted outlines fitting worse than this are checked
+    clean_fit: 0.95                  # the replacement fits its quad at least this well
+    min_iou: 0.5                     # ... overlaps the accepted outline at least this much
+    min_score: 0.95                  # ... and the classifier trusts it this much
   combine:                    # experiment: network-aware classifier + a classical-feature partner
     enabled: false            # OFF. max: recovers 2 real docs (r24, r06) but brings back 3 false positives,
                               # synthetic F1 -0.013 / -0.027 / -0.002 / -0.020 (val / closeup / hard / clip).
